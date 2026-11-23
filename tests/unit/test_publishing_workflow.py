@@ -1531,3 +1531,60 @@ async def test_publish_ad_passes_configured_package_selection(
         captcha_config = test_bot.config.captcha, root_url = test_bot.root_url,
         known_published_ad_ids = None, package_selection = package_selection,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("delay", "expected_waits"), [("0s", 0), ("2m", 2), ("4m-8m", 2)])
+async def test_publish_ads_waits_between_ads(
+    test_bot:KleinanzeigenBot, base_ad_config:dict[str, Any], tmp_path:Path,
+    delay:str, expected_waits:int,
+) -> None:
+    """The configured delay is applied between ads, never after the last one."""
+    test_bot.config.publishing.delay_between_ads = delay
+    ad_cfgs:list[tuple[str, Ad, dict[str, Any]]] = [
+        (str(tmp_path / f"ad{nr}.yaml"), Ad.model_validate(base_ad_config | {"id": None}), {})
+        for nr in range(3)
+    ]
+
+    with (
+        patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as web_sleep,
+        patch("kleinanzeigen_bot.published_ads.fetch_published_ads", new_callable = AsyncMock, return_value = []),
+        patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.publishing_workflow.check_publishing_result", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.publishing_workflow.delete_old_ad_if_needed", new_callable = AsyncMock),
+        patch.object(test_bot, "web_await", new_callable = AsyncMock),
+    ):
+        await test_bot.publish_ads(ad_cfgs)
+
+    # three ads -> at most two gaps
+    assert web_sleep.await_count == expected_waits
+    for aufruf in web_sleep.await_args_list:
+        gewartet = aufruf.args[0]
+        if delay == "2m":
+            assert gewartet == 120_000
+        else:
+            assert 240_000 <= gewartet <= 480_000
+
+
+@pytest.mark.asyncio
+async def test_publish_ads_stops_at_max_ads_per_run(
+    test_bot:KleinanzeigenBot, base_ad_config:dict[str, Any], tmp_path:Path,
+) -> None:
+    """The run limit stops a batch instead of working the whole list."""
+    test_bot.config.publishing.max_ads_per_run = 2
+    ad_cfgs:list[tuple[str, Ad, dict[str, Any]]] = [
+        (str(tmp_path / f"ad{nr}.yaml"), Ad.model_validate(base_ad_config | {"id": None}), {})
+        for nr in range(5)
+    ]
+
+    with (
+        patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.published_ads.fetch_published_ads", new_callable = AsyncMock, return_value = []),
+        patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock) as publish,
+        patch("kleinanzeigen_bot.publishing_workflow.check_publishing_result", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.publishing_workflow.delete_old_ad_if_needed", new_callable = AsyncMock),
+        patch.object(test_bot, "web_await", new_callable = AsyncMock),
+    ):
+        await test_bot.publish_ads(ad_cfgs)
+
+    assert publish.await_count == 2

@@ -879,9 +879,15 @@ class WebScrapingMixin:  # noqa: PLR0904
             "--disable-search-engine-choice-screen",
             "--disable-features=MediaRouter",
             "--use-mock-keychain",
-            # https://chromium.googlesource.com/chromium/src/+/master/net/dns/README.md#request-remapping
-            '--host-resolver-rules="MAP connect.facebook.net 127.0.0.1, MAP securepubads.g.doubleclick.net 127.0.0.1, MAP www.googletagmanager.com 127.0.0.1"',
         ]
+
+        if self.browser_config.block_tracking_hosts:
+            # https://chromium.googlesource.com/chromium/src/+/master/net/dns/README.md#request-remapping
+            browser_args.append(
+                '--host-resolver-rules="MAP connect.facebook.net 127.0.0.1, '
+                "MAP securepubads.g.doubleclick.net 127.0.0.1, "
+                'MAP www.googletagmanager.com 127.0.0.1"'
+            )
 
         if self.browser_config.suppress_unsupported_flag_warning:
             browser_args.append("--test-type")  # https://stackoverflow.com/a/36746675/5116073
@@ -898,6 +904,14 @@ class WebScrapingMixin:  # noqa: PLR0904
 
         if self.browser_config.use_private_window:
             browser_args.append("-inprivate" if is_edge else "--incognito")
+            if self.browser_config.user_data_dir:
+                # Incognito discards cookies on exit, so the configured profile can
+                # never keep a login and every run has to sign in again.
+                LOG.warning(
+                    "browser.user_data_dir is set but browser.use_private_window is true. "
+                    "Private mode discards cookies on exit, so the session is not reused "
+                    "and the bot logs in on every run. Set use_private_window: false to keep it."
+                )
 
         if self.browser_config.profile_name:
             LOG.info(" -> Browser profile name: %s", self.browser_config.profile_name)

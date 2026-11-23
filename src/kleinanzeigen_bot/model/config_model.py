@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from gettext import gettext as _
 from string import Formatter
 from typing import Annotated, Any, Final, Literal
@@ -13,7 +14,7 @@ from typing_extensions import deprecated
 
 from kleinanzeigen_bot.model.update_check_model import UpdateCheckConfig
 from kleinanzeigen_bot.utils import dicts, loggers
-from kleinanzeigen_bot.utils.misc import get_attr
+from kleinanzeigen_bot.utils.misc import get_attr, split_duration_range
 from kleinanzeigen_bot.utils.pydantics import ContextualModel
 
 LOG:Final[loggers.Logger] = loggers.get_logger(__name__)
@@ -22,6 +23,8 @@ _MAX_PERCENTAGE:Final[int] = 100
 _FIELD_NAME_PREFIX:Final[str] = "download."
 _DOWNLOAD_TEMPLATE_ALLOWED_FIELDS:Final[frozenset[str]] = frozenset({"id", "title"})
 DEFAULT_DOWNLOAD_DIR:Final[str] = "downloaded-ads"
+# one or more <number><unit> pairs, e.g. "0s", "2m", "1h30m", "2d 4h"
+_DURATION_PATTERN:Final[re.Pattern[str]] = re.compile(r"\s*(?:\d+\s*[dhms]\s*)+")
 
 
 class AutoPriceReductionConfig(ContextualModel):
@@ -225,6 +228,13 @@ class BrowserConfig(ContextualModel):
         ),
         examples = ['"--headless"', '"--disable-dev-shm-usage"', '"--user-data-dir=/path/to/profile"'],
     )
+    block_tracking_hosts:bool = Field(
+        default = True,
+        description = (
+            "redirect known ad and analytics hosts to 127.0.0.1 so they never load. "
+            "Set to false to let the page load them like an ordinary browser session would"
+        ),
+    )
     suppress_unsupported_flag_warning:bool = Field(
         default = True,
         description=(
@@ -307,6 +317,39 @@ class PublishingConfig(ContextualModel):
             "only paths whose names match the template structure are updated."
         ),
     )
+    delay_between_ads:str = Field(
+        default = "0s",
+        description = (
+            "time to wait after each published ad before publishing the next one. "
+            "Either a single duration (2m) or a range the wait is drawn from (4m-8m). "
+            "A range is recommended: a constant gap between ads is itself a recognizable pattern. "
+            "The default 0s publishes ads back to back, and no wait is added after the last ad of a run"
+        ),
+        examples = ["0s", "4m-8m", "2m"],
+    )
+    max_ads_per_run:int = Field(
+        default = 0,
+        ge = 0,
+        description = (
+            "stop a publish run after this many successfully published ads (0 = no limit). "
+            "Publishing many ads in one run is what marketplaces flag as batch automation"
+        ),
+        examples = [0, 5, 10],
+    )
+
+    @field_validator("delay_between_ads")
+    @classmethod
+    def _validate_delay_between_ads(cls, value:str) -> str:
+        # parse_duration() silently yields 0 for unparsable input, so reject
+        # anything that is not a duration or a range of two up front.
+        low, high = split_duration_range(value)
+        if low is None or high is None:
+            raise ValueError(
+                _("publishing.delay_between_ads must be a duration like 2m or a range like 4m-8m, got: %s") % value
+            )
+        if high < low:
+            raise ValueError(_("publishing.delay_between_ads range must not end before it starts: %s") % value)
+        return value
 
 
 class DeletingConfig(ContextualModel):

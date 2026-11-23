@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © Sebastian Thomschke and contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-ArtifactOfProjectHomePage: https://github.com/Second-Hand-Friends/kleinanzeigen-bot/
-import asyncio, decimal, re, sys, time  # isort: skip
+import asyncio, decimal, re, secrets, sys, time  # isort: skip
 import unicodedata
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from gettext import gettext as _
-from typing import Any, TypeVar
+from typing import Any, Final, TypeVar
 
 from sanitize_filename import sanitize
 
@@ -268,6 +268,48 @@ def parse_duration(text:str) -> timedelta:
         elif unit == "s":
             kwargs["seconds"] = kwargs.get("seconds", 0) + int(value)
     return timedelta(**kwargs)
+
+
+# SystemRandom keeps the drawn waits unpredictable, matching the rest of the project.
+_rng:Final = secrets.SystemRandom()
+
+_DURATION_PART:Final[re.Pattern[str]] = re.compile(r"\s*(?:\d+\s*[dhms]\s*)+")
+
+
+def split_duration_range(text:str) -> tuple[timedelta | None, timedelta | None]:
+    """Parse a duration or a range of two into (low, high).
+
+    ``parse_duration`` silently returns zero for unparsable input, which turns a
+    typo into "no wait at all". This helper validates the shape first and
+    reports failure instead.
+
+    Examples:
+    >>> split_duration_range("2m")
+    (datetime.timedelta(seconds=120), datetime.timedelta(seconds=120))
+
+    >>> split_duration_range("4m-8m")
+    (datetime.timedelta(seconds=240), datetime.timedelta(seconds=480))
+
+    >>> split_duration_range("two minutes")
+    (None, None)
+    """
+    teile = [part.strip() for part in text.split("-", maxsplit = 1)]
+    if not all(teil and _DURATION_PART.fullmatch(teil) for teil in teile):
+        return None, None
+    low = parse_duration(teile[0])
+    high = parse_duration(teile[-1])
+    return low, high
+
+
+def pick_duration(text:str) -> timedelta:
+    """Return the configured wait, drawn at random when *text* names a range."""
+    low, high = split_duration_range(text)
+    if low is None or high is None:
+        return timedelta(0)
+    if high <= low:
+        return low
+    spanne = (high - low).total_seconds()
+    return low + timedelta(seconds = _rng.uniform(0, spanne))
 
 
 def format_timedelta(td:timedelta) -> str:

@@ -280,3 +280,36 @@ def test_truncate_for_log_keeps_short_values_on_one_line(value:object, expected:
 def test_truncate_for_log_caps_long_values() -> None:
     result = misc.truncate_for_log("x" * 121_075, max_length = 300)
     assert result == "x" * 300 + "… (+120775 chars)"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("text", "low_s", "high_s"), [
+    ("2m", 120, 120),
+    ("4m-8m", 240, 480),
+    ("0s", 0, 0),
+    ("30s - 2m", 30, 120),
+])
+def test_split_duration_range_parses(text:str, low_s:int, high_s:int) -> None:
+    low, high = misc.split_duration_range(text)
+    assert low is not None
+    assert high is not None
+    assert (low.total_seconds(), high.total_seconds()) == (low_s, high_s)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("text", ["", "two minutes", "4m-", "-8m", "abc"])
+def test_split_duration_range_rejects_garbage(text:str) -> None:
+    assert misc.split_duration_range(text) == (None, None)
+
+
+@pytest.mark.unit
+def test_pick_duration_stays_within_the_range() -> None:
+    """A range must actually vary, otherwise the gap is a recognizable pattern."""
+    gezogen = {misc.pick_duration("4m-8m").total_seconds() for _ in range(50)}
+    assert all(240 <= s <= 480 for s in gezogen)
+    assert len(gezogen) > 1, "pick_duration returned a constant for a range"
+
+
+@pytest.mark.unit
+def test_pick_duration_of_single_value_is_exact() -> None:
+    assert misc.pick_duration("2m").total_seconds() == 120

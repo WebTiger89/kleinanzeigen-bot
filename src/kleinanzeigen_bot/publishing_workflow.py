@@ -32,6 +32,7 @@ from .model.ad_model import Ad, AdUpdateStrategy
 from .model.config_model import Config
 from .published_ads import PublishedAd, PublishedAdsFetchIncompleteError, ad_matches_id
 from .utils import loggers as _loggers
+from .utils import misc as _misc
 from .utils.exceptions import (
     AdBatchError,
     AdFormValidationError,
@@ -45,6 +46,8 @@ from .utils.web_scraping_mixin import By, Is, WebScrapingMixin
 LOG = _loggers.get_logger(__name__)
 
 SUBMISSION_MAX_RETRIES:Final[int] = 3
+#: Number of ads in one run from which the bulk-publishing warning is shown.
+BULK_PUBLISH_WARN_THRESHOLD:Final[int] = 5
 
 
 class PostPublishPersistenceError(RuntimeError):
@@ -371,7 +374,12 @@ async def publish_ads(
         else None
     )
 
+    _warn_about_bulk_publishing(len(ad_cfgs))
+
     for idx, (ad_file, ad_cfg, ad_cfg_orig) in enumerate(ad_cfgs, start = 1):
+        if _run_limit_reached(count - failed_count, config):
+            break
+
         LOG.info("Processing %s/%s: '%s' from [%s]...", idx, len(ad_cfgs), ad_cfg.title, ad_file)
 
         published_ads_for_matching = (
@@ -489,28 +497,91 @@ async def publish_ads(
 
         # Check publishing result separately (no retry - ad is already submitted)
         if success:
-            try:
-                publish_timeout = web.timeout("publishing_result")
-                await web.web_await(
-                    lambda: check_publishing_result(web),
-                    timeout = publish_timeout,
-                )
-            except TimeoutError:
-                LOG.warning(
-                    " -> Could not confirm publishing for '%s', but ad may be online",
-                    ad_cfg.title,
-                )
-
-            await delete_old_ad_if_needed(
+            await _confirm_and_clean_up(
                 web, ad_cfg, published_ads_for_matching,
-                timing = "AFTER_PUBLISH",
                 keep_old_ads = keep_old_ads,
                 config = config,
                 root_url = root_url,
                 known_published_ad_ids = known_published_ad_ids,
             )
 
+        await _delay_between_ads(web, config, is_last = idx == len(ad_cfgs))
+
     _report_batch_result(AdUpdateStrategy.REPLACE, count - failed_count, failed_count)
+
+
+async def _confirm_and_clean_up(
+    web:WebScrapingMixin,
+    ad_cfg:Ad,
+    published_ads_for_matching:list[PublishedAd],
+    *,
+    keep_old_ads:bool,
+    config:Config,
+    root_url:str,
+    known_published_ad_ids:set[int] | None,
+) -> None:
+    """Confirm the publishing result and delete the superseded ad if configured."""
+    try:
+        publish_timeout = web.timeout("publishing_result")
+        await web.web_await(
+            lambda: check_publishing_result(web),
+            timeout = publish_timeout,
+        )
+    except TimeoutError:
+        LOG.warning(
+            " -> Could not confirm publishing for '%s', but ad may be online",
+            ad_cfg.title,
+        )
+
+    await delete_old_ad_if_needed(
+        web, ad_cfg, published_ads_for_matching,
+        timing = "AFTER_PUBLISH",
+        keep_old_ads = keep_old_ads,
+        config = config,
+        root_url = root_url,
+        known_published_ad_ids = known_published_ad_ids,
+    )
+
+
+async def _delay_between_ads(web:WebScrapingMixin, config:Config, *, is_last:bool) -> None:
+    """Wait the configured time before the next ad is published.
+
+    Publishing many ads back to back looks like batch automation to the
+    platform, and so does a constant gap between them. Configure
+    ``publishing.delay_between_ads`` as a range (``4m-8m``) to draw the wait
+    at random. The default of ``0s`` keeps the previous behaviour, and no
+    wait is added after the last ad of a run.
+    """
+    if is_last:
+        return
+    delay = _misc.pick_duration(config.publishing.delay_between_ads)
+    delay_ms = int(delay.total_seconds() * 1000)
+    if delay_ms <= 0:
+        return
+    LOG.info("Waiting %s before publishing the next ad...", _misc.format_timedelta(delay))
+    await web.web_sleep(delay_ms, delay_ms)
+
+
+def _run_limit_reached(published:int, config:Config) -> bool:
+    """Whether ``publishing.max_ads_per_run`` has been reached."""
+    limit = config.publishing.max_ads_per_run
+    if limit <= 0 or published < limit:
+        return False
+    LOG.warning("Reached publishing.max_ads_per_run (%s). Stopping; rerun later for the rest.", limit)
+    return True
+
+
+def _warn_about_bulk_publishing(ad_count:int) -> None:
+    """Point out a large run before it starts.
+
+    Marketplaces treat a burst of new ads as batch automation. Users have no
+    way of knowing that until an account is restricted, so say it up front.
+    """
+    if ad_count < BULK_PUBLISH_WARN_THRESHOLD:
+        return
+    LOG.warning("About to publish %s ads in a single run.", ad_count)
+    LOG.warning("Large runs can get an account restricted. Consider publishing in smaller batches,")
+    LOG.warning("and set publishing.delay_between_ads (e.g. 4m-8m) and publishing.max_ads_per_run.")
 
 
 async def update_ads(

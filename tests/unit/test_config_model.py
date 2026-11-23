@@ -498,3 +498,40 @@ def test_login_entry_mode_accepts_supported_values(mode:str) -> None:
 def test_login_entry_mode_rejects_unknown_value() -> None:
     with pytest.raises(ValueError, match = "entry_mode"):
         Config.model_validate({"login": {"username": "dummy", "password": "dummy", "entry_mode": "UNKNOWN"}})  # noqa: S106
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", ["0s", "2m", "90s", "1h30m", "2d 4h", "4m-8m", "30s-2m"])
+def test_delay_between_ads_accepts_durations(value:str) -> None:
+    config = Config.model_validate({"publishing": {"delay_between_ads": value}})
+    assert config.publishing.delay_between_ads == value
+
+
+@pytest.mark.unit
+def test_delay_between_ads_defaults_to_no_wait() -> None:
+    assert Config.model_validate({}).publishing.delay_between_ads == "0s"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", ["", "invalid input", "2 minutes", "zwei", "m2", "8m-4m", "4m-", "-8m"])
+def test_delay_between_ads_rejects_unparsable_values(value:str) -> None:
+    """parse_duration() yields 0 for garbage, so the config must reject it loudly."""
+    with pytest.raises(ValueError, match = "delay_between_ads"):
+        Config.model_validate({"publishing": {"delay_between_ads": value}})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [0, 5, 100])
+def test_max_ads_per_run_accepts_non_negative(value:int) -> None:
+    assert Config.model_validate({"publishing": {"max_ads_per_run": value}}).publishing.max_ads_per_run == value
+
+
+@pytest.mark.unit
+def test_max_ads_per_run_rejects_negative() -> None:
+    with pytest.raises(ValueError, match = "max_ads_per_run"):
+        Config.model_validate({"publishing": {"max_ads_per_run": -1}})
+
+
+@pytest.mark.unit
+def test_block_tracking_hosts_defaults_to_enabled() -> None:
+    assert Config.model_validate({}).browser.block_tracking_hosts is True

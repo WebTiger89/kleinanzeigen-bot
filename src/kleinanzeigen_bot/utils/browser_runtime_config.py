@@ -14,6 +14,7 @@ class BrowserConfig:
 
     Attributes:
         arguments: Additional browser command-line arguments.
+        block_tracking_hosts: Whether to redirect ad and analytics hosts to 127.0.0.1.
         suppress_unsupported_flag_warning: Whether to add --test-type to suppress browser warnings.
         binary_location: Path to the browser executable, or None for auto-detection.
         extensions: List of extension paths to load.
@@ -24,6 +25,7 @@ class BrowserConfig:
 
     def __init__(self) -> None:
         self.arguments:list[str] = []
+        self.block_tracking_hosts:bool = True
         self.suppress_unsupported_flag_warning:bool = True
         self.binary_location:str | None = None
         self.extensions:list[str] = []

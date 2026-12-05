@@ -9,7 +9,7 @@ from typing import Any, Final, cast, overload
 from urllib.parse import urlparse
 
 import nodriver, psutil  # isort: skip
-from nodriver.cdp import browser as cdp_browser, dom as cdp_dom, input_ as cdp_input, runtime as cdp_runtime  # isort: skip
+from nodriver.cdp import browser as cdp_browser, dom as cdp_dom, input_ as cdp_input, page as cdp_page, runtime as cdp_runtime  # isort: skip
 from typing import TYPE_CHECKING, TypeGuard
 
 from nodriver.core.browser import Browser
@@ -600,6 +600,7 @@ class WebScrapingMixin:  # noqa: PLR0904
             self.browser = await self._connect_to_remote_browser(remote_host, remote_port)
             LOG.info("New Browser session is %s", self.browser.websocket_url)
             self._browser_session_is_remote = True
+            await self._inject_stealth_scripts()
             return
 
         ########################################################
@@ -629,6 +630,7 @@ class WebScrapingMixin:  # noqa: PLR0904
             self.browser = await nodriver.start(cfg)  # type: ignore[attr-defined]
             LOG.info("New Browser session is %s", self.browser.websocket_url)
             self._browser_session_is_remote = False
+            await self._inject_stealth_scripts()
         except asyncio.CancelledError:
             self._cleanup_session_resources()
             raise
@@ -689,6 +691,27 @@ class WebScrapingMixin:  # noqa: PLR0904
                 LOG.error("3. Start browser manually with: %s --remote-debugging-port=%d", self.browser_config.binary_location, port)
                 LOG.error("4. Check if any antivirus or security software is blocking the connection")
             raise
+
+    async def _inject_stealth_scripts(self) -> None:
+        """Inject stealth overrides that run before every new document."""
+        humanization = self._get_humanization_config()
+        if not humanization.enabled:
+            return
+        tab = self.browser.main_tab if self.browser else None
+        if tab is None:
+            return
+        try:
+            await tab.send(cdp_page.add_script_to_evaluate_on_new_document(
+                'Object.defineProperty(navigator, "webdriver", {get: () => undefined});'
+                'delete navigator.__proto__.webdriver;'
+                'const _origQuery = window.navigator.permissions.query;'
+                'window.navigator.permissions.query = (p) =>'
+                '  p.name === "notifications" ? Promise.resolve({state: Notification.permission}) : _origQuery.call(navigator.permissions, p);'
+                'Object.keys(window).filter(k => /^cdc_|^__webdriver/.test(k)).forEach(k => { try { delete window[k]; } catch {} });'
+            ))
+            LOG.debug("Stealth scripts injected")
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("Stealth script injection failed: %s", exc)
 
     def _is_kleinanzeigen_page(self, url:str | None) -> bool:
         if not url:
@@ -1378,8 +1401,8 @@ class WebScrapingMixin:  # noqa: PLR0904
 
             await self.page.send(cdp_input.dispatch_mouse_event(
                 type_ = "mouseMoved",
-                x = round(px),
-                y = round(py),
+                x = round(px + _rng.gauss(0, 1.5)),
+                y = round(py + _rng.gauss(0, 1.5)),
             ))
 
             # Ease-in-out timing: slow at start, fast in middle, slow at end
@@ -1405,7 +1428,7 @@ class WebScrapingMixin:  # noqa: PLR0904
             button = mouse_button,
             click_count = 1,
         ))
-        await asyncio.sleep(_rng.uniform(40, 100) / 1_000)
+        await asyncio.sleep(min(max(_rng.lognormvariate(math.log(65), 0.3), 40), 150) / 1_000)
         await self.page.send(cdp_input.dispatch_mouse_event(
             type_ = "mouseReleased",
             x = round(x),
@@ -1432,43 +1455,35 @@ class WebScrapingMixin:  # noqa: PLR0904
 
         Collects all option texts in one JS call, matches with normalised
         case-insensitive comparison, scrolls the winning element into view,
-        resolves it as a nodriver :class:`Element` and clicks it via
-        :meth:`_humanized_click`.
+        retrieves its bounding rect via JS, and clicks it at those coordinates
+        via CDP — no nodriver Element resolution needed.
 
         :returns: ``True`` when the option was found and clicked, ``False`` otherwise.
         """
-        # Gather all option texts in a single round-trip
-        texts = await self.web_apply(
+        rect = await self.web_apply(
             listbox,
-            '(elem) => Array.from(elem.querySelectorAll(\'[role="option"]\')).map(o => (o.textContent || "").replace(/\\s+/g, " ").trim())',
+            '(elem) => {'
+            '  const opts = Array.from(elem.querySelectorAll(\'[role="option"]\'));'
+            '  const needle = ' + repr(" ".join(value.split()).strip().lower()) + ';'
+            '  for (const o of opts) {'
+            '    const t = (o.textContent || "").replace(/\\s+/g, " ").trim().toLowerCase();'
+            '    if (t === needle) {'
+            '      o.scrollIntoView({block: "nearest"});'
+            '      const r = o.getBoundingClientRect();'
+            '      return {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};'
+            '    }'
+            '  }'
+            '  return null;'
+            '}',
         )
-        if not texts:
+        if not rect or not isinstance(rect, dict):
             return False
 
-        needle = " ".join(value.split()).strip().lower()
-        match_index:int | None = None
-        for i, text in enumerate(texts):
-            if isinstance(text, str) and " ".join(text.split()).strip().lower() == needle:
-                match_index = i
-                break
-
-        if match_index is None:
-            return False
-
-        # Scroll the matched option into view (best-effort)
-        await self.web_apply(
-            listbox,
-            f'(elem) => {{ const opts = elem.querySelectorAll(\'[role="option"]\'); if (opts[{match_index}]) try {{ opts[{match_index}].scrollIntoView({{block: "nearest"}}); }} catch {{}} }}',
-        )
-
-        # Resolve the option as a nodriver Element and click via CDP
-        options = await self.web_find_all(
-            By.CSS_SELECTOR, '[role="option"]', parent = listbox, timeout = self.timeout("quick_dom"),
-        )
-        if match_index < len(options):
-            await self._humanized_click(options[match_index])
-            return True
-        return False
+        cx = rect["x"] + _rng.uniform(-0.2, 0.2) * rect.get("w", 0)
+        cy = rect["y"] + _rng.uniform(-0.2, 0.2) * rect.get("h", 0)
+        await self._move_mouse_to(cx, cy)
+        await self._click_at(cx, cy)
+        return True
 
     async def web_click(self, selector_type:By, selector_value:str, *, timeout:int | float | None = None) -> Element:
         """
@@ -1805,8 +1820,10 @@ class WebScrapingMixin:  # noqa: PLR0904
         :raises TimeoutError: if element could not be found within time
         """
         input_field = await self.web_find(selector_type, selector_value, timeout = timeout)
-        await self._clear_input(input_field)
         humanization = self._get_humanization_config()
+        if humanization.enabled:
+            await self._humanized_click(input_field)
+        await self._clear_input(input_field)
         if humanization.enabled and humanization.typing_jitter:
             await self._humanized_type(input_field, str(text))
         else:
@@ -1824,12 +1841,23 @@ class WebScrapingMixin:  # noqa: PLR0904
         max_ms = humanization.typing_delay_max_ms
         try:
             for char in text:
+                if _rng.random() < 0.02 and char.isalpha():
+                    wrong = _rng.choice("abcdefghijklmnopqrstuvwxyz")
+                    await input_field.send_keys(wrong)
+                    await asyncio.sleep(_rng.uniform(80, 200) / 1_000)
+                    await input_field.send_keys("\b")
+                    await asyncio.sleep(_rng.uniform(40, 100) / 1_000)
                 await input_field.send_keys(char)
                 delay_ms = min_ms if max_ms <= min_ms else _rng.randint(min_ms, max_ms)
                 if delay_ms > 0:
+                    if char in " \n\t":
+                        delay_ms = int(delay_ms * _rng.uniform(1.3, 1.8))
+                    elif char.lower() in "yqxjz":
+                        delay_ms = int(delay_ms * _rng.uniform(1.2, 1.5))
+                    elif char.lower() in "ensirat":
+                        delay_ms = int(delay_ms * _rng.uniform(0.7, 0.9))
                     await asyncio.sleep(delay_ms / 1_000)
         except Exception as ex:
-            # Character-wise typing failed partway through; clear and send the full text.
             LOG.debug("Humanized typing failed, falling back to full send_keys(): %s", ex)
             await self._clear_input(input_field)
             await input_field.send_keys(text)
@@ -1906,7 +1934,30 @@ class WebScrapingMixin:  # noqa: PLR0904
             " ... pausing for %d ms ...",
             duration,
         )
-        await asyncio.sleep(duration / 1_000)
+        await self._sleep_with_mouse_drift(duration / 1_000)
+
+    async def _sleep_with_mouse_drift(self, seconds:float) -> None:
+        """Sleep while adding subtle mouse micro-movements when humanization is enabled."""
+        humanization = self._get_humanization_config()
+        if not humanization.enabled or self._last_mouse_x < 0 or seconds < 1.0:
+            await asyncio.sleep(seconds)
+            return
+        elapsed = 0.0
+        while elapsed < seconds:
+            drift_interval = _rng.uniform(1.0, 3.0)
+            nap = min(drift_interval, seconds - elapsed)
+            await asyncio.sleep(nap)
+            elapsed += nap
+            if elapsed < seconds:
+                dx = _rng.uniform(-15, 15)
+                dy = _rng.uniform(-10, 10)
+                nx = max(0, self._last_mouse_x + dx)
+                ny = max(0, self._last_mouse_y + dy)
+                await self.page.send(cdp_input.dispatch_mouse_event(
+                    type_ = "mouseMoved", x = round(nx), y = round(ny),
+                ))
+                self._last_mouse_x = nx
+                self._last_mouse_y = ny
 
     async def navigate_paginated_ad_overview(
         self,
@@ -2058,10 +2109,15 @@ class WebScrapingMixin:  # noqa: PLR0904
 
         if humanization.enabled:
             while current_y_pos < bottom_y_pos:
+                if _rng.random() < 0.15 and current_y_pos > viewport_h:
+                    back = _rng.randint(int(viewport_h * 0.2), int(viewport_h * 0.5))
+                    current_y_pos = max(0, current_y_pos - back)
+                    await self.web_execute(f"window.scrollTo({{top: {current_y_pos}, behavior: 'smooth'}})")
+                    await asyncio.sleep(_rng.uniform(0.4, 1.2))
                 chunk = _rng.randint(int(viewport_h * 0.4), int(viewport_h * 0.85))
                 current_y_pos = min(current_y_pos + chunk, bottom_y_pos)
                 await self.web_execute(f"window.scrollTo({{top: {current_y_pos}, behavior: 'smooth'}})")
-                await asyncio.sleep(_rng.uniform(0.6, 2.0))  # reading pause
+                await asyncio.sleep(_rng.uniform(0.6, 2.0))
         else:
             while current_y_pos < bottom_y_pos:
                 current_y_pos += scroll_length

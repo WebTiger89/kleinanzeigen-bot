@@ -6,6 +6,7 @@
 
 import json
 import re
+import secrets
 from collections.abc import Mapping, Sequence
 from gettext import gettext as _
 from typing import Any, Final, cast
@@ -37,6 +38,8 @@ from .utils.misc import ensure
 from .utils.web_scraping_mixin import By, Element, Is, WebScrapingMixin
 
 LOG:Final[_loggers.Logger] = _loggers.get_logger(__name__)
+_rng:Final = secrets.SystemRandom()
+
 # CSS-selector counterparts for the redesigned publishing form where nodriver
 # XPath evaluation (via CDP dom.perform_search) is unreliable.
 # Kleinanzeigen renders overlays as either native <dialog open> or ARIA
@@ -664,7 +667,7 @@ async def set_contact_fields(web:WebScrapingMixin, contact:Contact) -> None:
             if await web.web_check(By.ID, "ad-street", Is.DISABLED):
                 await web.web_click(By.ID, "ad-address-visibility")
                 await web.web_sleep()
-            await web.web_set_input_value("ad-street", contact.street)
+            await web.web_input(By.ID, "ad-street", contact.street)
         except TimeoutError:
             LOG.warning("Could not set contact street.")
 
@@ -674,7 +677,7 @@ async def set_contact_fields(web:WebScrapingMixin, contact:Contact) -> None:
     if contact.name:
         try:
             if not await web.web_check(By.ID, "ad-name", Is.READONLY):
-                await web.web_set_input_value("ad-name", contact.name)
+                await web.web_input(By.ID, "ad-name", contact.name)
         except TimeoutError:
             LOG.warning("Could not set contact name.")
 
@@ -692,7 +695,7 @@ async def set_contact_fields(web:WebScrapingMixin, contact:Contact) -> None:
                 if await web.web_check(By.ID, "ad-phone", Is.DISABLED, timeout = web.timeout("quick_dom")):
                     await web.web_click(By.ID, "ad-phone-visibility", timeout = web.timeout("quick_dom"))
                     await web.web_sleep()
-                await web.web_set_input_value("ad-phone", contact.phone)
+                await web.web_input(By.ID, "ad-phone", contact.phone)
             except TimeoutError as ex:
                 LOG.warning("Could not set contact phone despite visible phone field: %s", ex)
 
@@ -821,7 +824,7 @@ async def set_pricing_fields(web:WebScrapingMixin, ad_cfg:Ad, ad_defaults:AdDefa
             except TimeoutError as ex:
                 raise TimeoutError(_("Failed to set price type '%s'") % price_type) from ex
         if ad_cfg.price is not None:
-            await web.web_set_input_value("ad-price-amount", str(ad_cfg.price))
+            await web.web_input(By.ID, "ad-price-amount", str(ad_cfg.price))
 
     #############################
     # set sell_directly
@@ -856,23 +859,36 @@ async def set_pricing_fields(web:WebScrapingMixin, ad_cfg:Ad, ad_defaults:AdDefa
     # set description
     #############################
     description = get_ad_description(ad_cfg, ad_defaults, with_affixes = True)
-    await web.web_set_input_value("ad-description", description)
+    await web.web_input(By.ID, "ad-description", description)
 
 
 async def _select_button_combobox(web:WebScrapingMixin, elem_id:str, value:str) -> None:
     """Select an option from a <button role="combobox"> dropdown by its API value.
 
-    Opens the control with a full native click sequence (pointerdown → mousedown →
-    mouseup → click) and selects the matching option in a single async browser
-    script execution.  Uses React fiber matching first, then DOM attribute
-    matching, then normalized text fallback.  The listbox search first checks the button's ID-suffixed element,
-    then the button's parentElement, then uses aria-controls/owns
-    association, and finally falls back to visible document-level
-    portal candidates with aria-labelledby matching.
+    Opens the control with a trusted CDP click (via :meth:`_humanized_click`)
+    and selects the matching option in a single async browser script execution.
+    Falls back to JS event dispatch when the CDP click fails.
+
+    Uses React fiber matching first, then DOM attribute matching, then
+    normalized text fallback.  The listbox search first checks the button's
+    ID-suffixed element, then the button's parentElement, then uses
+    aria-controls/owns association, and finally falls back to visible
+    document-level portal candidates with aria-labelledby matching.
     """
-    # Use web.timeout("quick_dom") as the JS-side polling budget, converted to milliseconds.
+    # Step 1: open the combobox with a trusted CDP click when possible
+    opened_via_cdp = False
+    try:
+        button = await web.web_find(By.ID, elem_id)
+        await web._humanized_click(button)
+        opened_via_cdp = True
+    except Exception:
+        LOG.debug("Humanized click on combobox button '%s' failed, falling back to JS event dispatch", elem_id)
+
+    # Step 2: find and click the matching option (complex React fiber / attribute /
+    # text matching stays in JS).  When the button was already opened via CDP the JS
+    # skips its own event dispatch to avoid toggling the dropdown closed.
     poll_deadline_ms = int(web.timeout("quick_dom") * 1000)
-    status = await web.web_execute(page_scripts.call("select_button_combobox", elem_id, value, poll_deadline_ms))
+    status = await web.web_execute(page_scripts.call("select_button_combobox", elem_id, value, poll_deadline_ms, opened_via_cdp))
     if not isinstance(status, dict) or not status.get("ok"):
         observed = status.get("options", []) if isinstance(status, dict) else []
         reason_code = status.get("reason", "unknown") if isinstance(status, dict) else "unknown"
@@ -1617,12 +1633,24 @@ async def fill_ad_form(
     await set_special_attributes(web, ad_cfg)
 
     #############################
-    # set shipping type/options/costs
+    # independent middle sections — shuffled to avoid a fixed fill order
     #############################
-    await set_shipping_form(web, ad_cfg, mode)
+    middle_sections:list[tuple[str, ...]] = [
+        ("shipping", ),
+        ("pricing", ),
+        ("contact", ),
+    ]
+    _rng.shuffle(middle_sections)
+    LOG.debug("Form section order: %s", [s[0] for s in middle_sections])
+    for (section_tag, ) in middle_sections:
+        if section_tag == "shipping":
+            await set_shipping_form(web, ad_cfg, mode)
+        elif section_tag == "pricing":
+            await set_pricing_fields(web, ad_cfg, ad_defaults)
+        elif section_tag == "contact":
+            await set_contact_fields(web, ad_cfg.contact)
 
-    await set_pricing_fields(web, ad_cfg, ad_defaults)
-
-    await set_contact_fields(web, ad_cfg.contact)
-
+    #############################
+    # images — always last
+    #############################
     await fill_image_section(web, ad_cfg)

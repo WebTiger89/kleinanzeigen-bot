@@ -195,6 +195,10 @@ kleinanzeigen_bot/publishing_workflow.py:
   open_ad_for_edit:
     "Could not reach edit form for ad %s through the ad overview": "Das Bearbeitungsformular für Anzeige %s konnte über die Anzeigenübersicht nicht erreicht werden"
 
+  _navigate_to_post_ad_form:
+    "'Anzeige aufgeben' nav link not found; falling back to direct URL": "'Anzeige aufgeben'-Link in der Navigation nicht gefunden; Fallback auf direkte URL"
+    "Timed out waiting for post-ad form after clicking nav link; falling back to direct URL": "Zeitüberschreitung beim Warten auf das Anzeigenformular nach Klick auf den Navigationslink; Fallback auf direkte URL"
+
 #################################################
 
   publish_ad:

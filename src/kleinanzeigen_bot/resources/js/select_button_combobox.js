@@ -10,14 +10,17 @@
    * @param {string} elemId id of the combobox button
    * @param {string} value API value, matched via React props, option attributes, then normalized text
    * @param {number} pollDeadlineMs how long to wait for the options to appear
+   * @param {boolean} [skipOpen] when true the button was already opened via CDP; skip JS event dispatch
    */
-  async function (elemId, value, pollDeadlineMs) {
+  async function (elemId, value, pollDeadlineMs, skipOpen) {
     const btn = document.getElementById(elemId);
     if (!btn) return { ok: false, reason: "button_not_found" };
-    btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
-    btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
-    btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
-    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    if (!skipOpen) {
+      btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    }
     /** @type {Element[] | null} */
     let options = null;
     const pollDeadline = Date.now() + pollDeadlineMs;

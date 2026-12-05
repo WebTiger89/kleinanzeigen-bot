@@ -329,6 +329,8 @@ class WebScrapingMixin:  # noqa: PLR0904
         self._viewport_width_warning_emitted:bool = False
         self._default_timeout_config:TimeoutConfig | None = None
         self._default_humanization_config:HumanizationConfig | None = None
+        self._last_mouse_x:float = -1
+        self._last_mouse_y:float = -1
         self.config:BotConfig = cast(BotConfig, None)
 
     def _get_humanization_config(self) -> HumanizationConfig:
@@ -1315,6 +1317,151 @@ class WebScrapingMixin:  # noqa: PLR0904
                 )
         raise AssertionError(_("Unsupported attribute: %s") % attr)
 
+    # ------------------------------------------------------------------
+    # Humanized mouse simulation
+    # ------------------------------------------------------------------
+
+    async def _get_element_clickpoint(self, element:Element) -> tuple[float, float]:
+        """Return a randomized click point inside the element's content box."""
+        box_model = await element._tab.send(cdp_dom.get_box_model(backend_node_id = element.backend_node_id))
+        quad = box_model.content  # Quad: [x1,y1, x2,y2, x3,y3, x4,y4]
+        xs = [quad[i] for i in range(0, 8, 2)]
+        ys = [quad[i] for i in range(1, 8, 2)]
+        cx = sum(xs) / 4.0
+        cy = sum(ys) / 4.0
+        w = max(xs) - min(xs)
+        h = max(ys) - min(ys)
+        # Offset within +/-25 % of width/height
+        x = cx + _rng.uniform(-0.25, 0.25) * w
+        y = cy + _rng.uniform(-0.25, 0.25) * h
+        return (x, y)
+
+    async def _move_mouse_to(self, x:float, y:float) -> None:
+        """Move the virtual mouse along a Bezier curve to (*x*, *y*)."""
+        if self._last_mouse_x == -1:
+            # Initialize from viewport center
+            self._last_mouse_x = 640.0
+            self._last_mouse_y = 400.0
+
+        sx, sy = self._last_mouse_x, self._last_mouse_y
+        dx = x - sx
+        dy = y - sy
+        dist = math.hypot(dx, dy)
+        if dist < 1:
+            self._last_mouse_x = x
+            self._last_mouse_y = y
+            return
+
+        # Perpendicular unit vector
+        perp_x = -dy / dist
+        perp_y = dx / dist
+
+        # Two control points at 1/3 and 2/3, offset perpendicular by 30-120 px
+        offset1 = _rng.uniform(30, 120) * _rng.choice((-1, 1))
+        offset2 = _rng.uniform(30, 120) * _rng.choice((-1, 1))
+        p1x = sx + dx / 3 + perp_x * offset1
+        p1y = sy + dy / 3 + perp_y * offset1
+        p2x = sx + 2 * dx / 3 + perp_x * offset2
+        p2y = sy + 2 * dy / 3 + perp_y * offset2
+
+        steps = _rng.randint(20, 30)
+        for i in range(1, steps + 1):
+            t = i / steps
+            inv = 1 - t
+            # Cubic Bezier: B(t) = (1-t)^3*P0 + 3*(1-t)^2*t*P1 + 3*(1-t)*t^2*P2 + t^3*P3
+            px = inv ** 3 * sx + 3 * inv ** 2 * t * p1x + 3 * inv * t ** 2 * p2x + t ** 3 * x
+            py = inv ** 3 * sy + 3 * inv ** 2 * t * p1y + 3 * inv * t ** 2 * p2y + t ** 3 * y
+
+            await self.page.send(cdp_input.dispatch_mouse_event(
+                type_ = "mouseMoved",
+                x = round(px),
+                y = round(py),
+            ))
+
+            # Ease-in-out timing: slow at start, fast in middle, slow at end
+            if t < 0.2:  # noqa: PLR2004  # start phase
+                delay_ms = _rng.uniform(8, 15)
+            elif t > 0.8:  # noqa: PLR2004  # end phase
+                delay_ms = _rng.uniform(8, 15)
+            else:  # middle phase
+                delay_ms = _rng.uniform(2, 5)
+            await asyncio.sleep(delay_ms / 1_000)
+
+        self._last_mouse_x = x
+        self._last_mouse_y = y
+
+    async def _click_at(self, x:float, y:float, button:str = "left") -> None:
+        """Press and release a mouse button at (*x*, *y*) via CDP."""
+        mouse_button = cdp_input.MouseButton(button)
+        await self.page.send(cdp_input.dispatch_mouse_event(
+            type_ = "mousePressed",
+            x = round(x),
+            y = round(y),
+            button = mouse_button,
+            click_count = 1,
+        ))
+        await asyncio.sleep(_rng.uniform(40, 100) / 1_000)
+        await self.page.send(cdp_input.dispatch_mouse_event(
+            type_ = "mouseReleased",
+            x = round(x),
+            y = round(y),
+            button = mouse_button,
+            click_count = 1,
+        ))
+
+    async def _humanized_click(self, element:Element) -> None:
+        """Click *element* with a realistic mouse path, or fall back to ``element.click()``."""
+        humanization = self._get_humanization_config()
+        if not humanization.enabled:
+            await element.click()
+            return
+        x, y = await self._get_element_clickpoint(element)
+        await self._move_mouse_to(x, y)
+        await self._click_at(x, y)
+
+    async def _click_listbox_option_via_cdp(self, listbox:Element, value:str) -> bool:
+        """Find a ``[role=option]`` in *listbox* by text and click it via CDP.
+
+        Collects all option texts in one JS call, matches with normalised
+        case-insensitive comparison, scrolls the winning element into view,
+        resolves it as a nodriver :class:`Element` and clicks it via
+        :meth:`_humanized_click`.
+
+        :returns: ``True`` when the option was found and clicked, ``False`` otherwise.
+        """
+        # Gather all option texts in a single round-trip
+        texts = await self.web_apply(
+            listbox,
+            '(elem) => Array.from(elem.querySelectorAll(\'[role="option"]\')).map(o => (o.textContent || "").replace(/\\s+/g, " ").trim())',
+        )
+        if not texts:
+            return False
+
+        needle = " ".join(value.split()).strip().lower()
+        match_index:int | None = None
+        for i, text in enumerate(texts):
+            if isinstance(text, str) and " ".join(text.split()).strip().lower() == needle:
+                match_index = i
+                break
+
+        if match_index is None:
+            return False
+
+        # Scroll the matched option into view (best-effort)
+        await self.web_apply(
+            listbox,
+            f'(elem) => {{ const opts = elem.querySelectorAll(\'[role="option"]\'); if (opts[{match_index}]) try {{ opts[{match_index}].scrollIntoView({{block: "nearest"}}); }} catch {{}} }}',
+        )
+
+        # Resolve the option as a nodriver Element and click via CDP
+        options = await self.web_find_all(
+            By.CSS_SELECTOR, '[role="option"]', parent = listbox, timeout = self.timeout("quick_dom"),
+        )
+        if match_index < len(options):
+            await self._humanized_click(options[match_index])
+            return True
+        return False
+
     async def web_click(self, selector_type:By, selector_value:str, *, timeout:int | float | None = None) -> Element:
         """
         Locates an HTML element by ID.
@@ -1323,7 +1470,11 @@ class WebScrapingMixin:  # noqa: PLR0904
         :raises TimeoutError: if element could not be found within time
         """
         elem = await self.web_find(selector_type, selector_value, timeout = timeout)
-        await elem.click()
+        humanization = self._get_humanization_config()
+        if humanization.enabled:
+            await self._humanized_click(elem)
+        else:
+            await elem.click()
         await self.web_sleep()
         return elem
 
@@ -1736,8 +1887,12 @@ class WebScrapingMixin:  # noqa: PLR0904
         if max_duration <= min_duration:  # noqa: SIM108  # intentional if/else (the ternary form breaks when min_duration=0)
             duration = min_duration
         else:
-            # Use the module RNG for all runtime jitter paths; keep bounds semantics unchanged.
-            duration = _rng.randrange(min_duration, max_duration)
+            # Log-normal draw centered on the geometric mean of the bounds, clamped to the
+            # original interval so callers' min/max semantics are preserved.
+            # Floor both operands at 1 so math.log never receives zero.
+            mu = math.log(math.sqrt(max(min_duration, 1) * max(max_duration, 1)))
+            sigma = 0.35
+            duration = int(min(max(_rng.lognormvariate(mu, sigma), min_duration), max_duration))
         LOG.log(
             loggers.INFO if duration > 1_500 else loggers.DEBUG,  # noqa: PLR2004 Magic value used in comparison
             " ... pausing for %d ms ...",
@@ -2035,10 +2190,18 @@ class WebScrapingMixin:  # noqa: PLR0904
         listbox_id = f"{elem_id}-menu"
         listbox = await self.web_find(By.ID, listbox_id, timeout = timeout)
 
-        ok = await self.web_apply(listbox, page_scripts.function("select_listbox_option", selected_value))
+        # Prefer a trusted CDP click on the matching option; fall back to
+        # the JS-dispatched click when the CDP path fails.
+        try:
+            clicked = await self._click_listbox_option_via_cdp(listbox, selected_value)
+        except Exception:
+            LOG.debug("CDP click on listbox option in '%s' failed, falling back to JS click", elem_id)
+            clicked = False
 
-        if not ok:
-            raise TimeoutError(_("Option '%(value)s' not found in button combobox '%(id)s'") % {"value": selected_value, "id": elem_id})
+        if not clicked:
+            ok = await self.web_apply(listbox, page_scripts.function("select_listbox_option", selected_value))
+            if not ok:
+                raise TimeoutError(_("Option '%(value)s' not found in button combobox '%(id)s'") % {"value": selected_value, "id": elem_id})
 
         await self.web_sleep()
         return listbox

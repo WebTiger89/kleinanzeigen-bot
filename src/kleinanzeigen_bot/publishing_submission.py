@@ -439,7 +439,7 @@ async def submit_and_confirm_ad(
     # set title (right before submit to prevent React re-render clearing it)
     #############################
     LOG.debug("Setting title '%s' (deferred to prevent React re-render clearing it)", ad_cfg.title)
-    await web.web_set_input_value("ad-title", ad_cfg.title)
+    await web.web_input(By.ID, "ad-title", ad_cfg.title)
 
     #############################
     # submit

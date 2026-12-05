@@ -84,6 +84,37 @@ async def open_ad_for_edit(web:WebScrapingMixin, *, root_url:str, ad_id:int | No
         raise TimeoutError(_("Could not reach edit form for ad %s through the ad overview") % ad_id)
 
 
+async def _navigate_to_post_ad_form(web:WebScrapingMixin, *, root_url:str) -> None:
+    """Reach the new-ad form through site navigation instead of a direct URL.
+
+    Tries the main-nav "Anzeige aufgeben" link first. Falls back to opening
+    the form URL directly when the button cannot be found within timeout.
+    """
+    # Ensure we are on a Kleinanzeigen page so the nav bar is present.
+    if not web.page or not web.page.url or root_url not in web.page.url:
+        await web.web_open(root_url, reload_if_already_open = True)
+        await web.dismiss_consent_banner()
+
+    post_ad_link = await web.web_probe(
+        By.CSS_SELECTOR,
+        '#site-mainnav-postad-link, a[href*="anzeige-aufgeben"]',
+    )
+    if post_ad_link is not None:
+        await web._humanized_click(post_ad_link)
+        try:
+            await web.web_await(
+                lambda: "anzeige-aufgeben" in (web.page.url or ""),
+                timeout = web.timeout("default"),
+            )
+        except TimeoutError:
+            LOG.warning(_("Timed out waiting for post-ad form after clicking nav link; falling back to direct URL"))
+            await web.web_open(f"{root_url}/p-anzeige-aufgeben-schritt2.html", reload_if_already_open = True)
+        await web.web_sleep()
+    else:
+        LOG.warning(_("'Anzeige aufgeben' nav link not found; falling back to direct URL"))
+        await web.web_open(f"{root_url}/p-anzeige-aufgeben-schritt2.html", reload_if_already_open = True)
+
+
 async def check_publishing_result(web:WebScrapingMixin) -> bool:
     """Check for publishing success messages (checking-done or not-completed)."""
     return await web.web_check(By.ID, "checking-done", Is.DISPLAYED) or await web.web_check(By.ID, "not-completed", Is.DISPLAYED)
@@ -191,7 +222,7 @@ async def publish_ad(
         )
 
         LOG.info("Publishing ad '%s'...", ad_cfg.title)
-        await web.web_open(f"{root_url}/p-anzeige-aufgeben-schritt2.html", reload_if_already_open = True)
+        await _navigate_to_post_ad_form(web, root_url = root_url)
     else:
         # Always run restore-first when enabled so previously applied reductions
         # are restored even when on_update is false.  The evaluator handles

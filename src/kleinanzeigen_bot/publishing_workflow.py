@@ -77,7 +77,7 @@ async def open_ad_for_edit(web:WebScrapingMixin, *, root_url:str, ad_id:int | No
         )
         if edit_link is None:
             return False
-        await edit_link.click()
+        await web._humanized_click(edit_link)
         return True
 
     if not await web.navigate_paginated_ad_overview(find_ad, open_page = False, max_pages = max_pages):

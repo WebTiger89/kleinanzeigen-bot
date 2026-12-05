@@ -206,7 +206,7 @@ async def login(
                 timeout = pre_login_gdpr_timeout,
             )
             if welcome_close is not None:
-                await welcome_close.click()
+                await web._humanized_click(welcome_close)
                 await web.web_sleep()
             await web.web_click(By.ID, "nav-menu-item-my-ads", timeout = sso_navigation_timeout)
             await web.web_click(
@@ -755,7 +755,7 @@ async def click_gdpr_banner(web:WebScrapingMixin, *, timeout:float | None = None
     gdpr_timeout = web.timeout("quick_dom") if timeout is None else timeout
     element = await web.web_probe(By.ID, "gdpr-banner-accept", timeout = gdpr_timeout)
     if element is not None:
-        await element.click()
+        await web._humanized_click(element)
         await web.web_sleep()
     else:
         LOG.debug("GDPR banner not present; continuing without click")

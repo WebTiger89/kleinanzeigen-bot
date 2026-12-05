@@ -160,7 +160,7 @@ async def _change_ad_state(
 
     LOG.info("Found '%s' button on page %s", label, page_num)
     try:
-        await button.click()
+        await web._humanized_click(button)
     except TimeoutError as ex:
         LOG.error(" -> FAILED: Timeout while switching ad '%s': %s", ad_cfg.title, ex)
         return False

@@ -1339,9 +1339,13 @@ class WebScrapingMixin:  # noqa: PLR0904
     async def _move_mouse_to(self, x:float, y:float) -> None:
         """Move the virtual mouse along a Bezier curve to (*x*, *y*)."""
         if self._last_mouse_x == -1:
-            # Initialize from viewport center
-            self._last_mouse_x = 640.0
-            self._last_mouse_y = 400.0
+            try:
+                vp = await self.web_execute("({x: window.innerWidth / 2, y: window.innerHeight / 2})")
+                self._last_mouse_x = float(vp["x"])
+                self._last_mouse_y = float(vp["y"])
+            except Exception:
+                self._last_mouse_x = 640.0
+                self._last_mouse_y = 400.0
 
         sx, sy = self._last_mouse_x, self._last_mouse_y
         dx = x - sx
@@ -1356,9 +1360,9 @@ class WebScrapingMixin:  # noqa: PLR0904
         perp_x = -dy / dist
         perp_y = dx / dist
 
-        # Two control points at 1/3 and 2/3, offset perpendicular by 30-120 px
-        offset1 = _rng.uniform(30, 120) * _rng.choice((-1, 1))
-        offset2 = _rng.uniform(30, 120) * _rng.choice((-1, 1))
+        # Two control points at 1/3 and 2/3, offset perpendicular proportional to distance
+        offset1 = _rng.uniform(0.15, 0.45) * dist * _rng.choice((-1, 1))
+        offset2 = _rng.uniform(0.15, 0.45) * dist * _rng.choice((-1, 1))
         p1x = sx + dx / 3 + perp_x * offset1
         p1y = sy + dy / 3 + perp_y * offset1
         p2x = sx + 2 * dx / 3 + perp_x * offset2
@@ -1392,6 +1396,7 @@ class WebScrapingMixin:  # noqa: PLR0904
 
     async def _click_at(self, x:float, y:float, button:str = "left") -> None:
         """Press and release a mouse button at (*x*, *y*) via CDP."""
+        await asyncio.sleep(_rng.uniform(50, 200) / 1_000)  # hover dwell
         mouse_button = cdp_input.MouseButton(button)
         await self.page.send(cdp_input.dispatch_mouse_event(
             type_ = "mousePressed",
@@ -1415,9 +1420,12 @@ class WebScrapingMixin:  # noqa: PLR0904
         if not humanization.enabled:
             await element.click()
             return
-        x, y = await self._get_element_clickpoint(element)
-        await self._move_mouse_to(x, y)
-        await self._click_at(x, y)
+        try:
+            x, y = await self._get_element_clickpoint(element)
+            await self._move_mouse_to(x, y)
+            await self._click_at(x, y)
+        except Exception:
+            await element.click()
 
     async def _click_listbox_option_via_cdp(self, listbox:Element, value:str) -> bool:
         """Find a ``[role=option]`` in *listbox* by text and click it via CDP.
@@ -1999,7 +2007,7 @@ class WebScrapingMixin:  # noqa: PLR0904
 
                 if next_button_element:
                     LOG.info("Navigating to page %s...", current_page + 1)
-                    await next_button_element.click()
+                    await self._humanized_click(next_button_element)
                     await self.web_sleep(3000, 4000)
                     current_page += 1
                 else:
@@ -2043,18 +2051,28 @@ class WebScrapingMixin:  # noqa: PLR0904
         :param scroll_speed: the speed of scrolling, higher is faster
         :param scroll_back_top: whether to scroll the page back to the top after scrolling to the bottom
         """
+        humanization = self._get_humanization_config()
         current_y_pos = 0
-        bottom_y_pos:int = await self.web_execute("document.body.scrollHeight")  # get bottom position
-        while current_y_pos < bottom_y_pos:  # scroll in steps until bottom reached
-            current_y_pos += scroll_length
-            await self.web_execute(f"window.scrollTo(0, {current_y_pos})")  # scroll one step
-            await asyncio.sleep(scroll_length / scroll_speed)
+        bottom_y_pos:int = await self.web_execute("document.body.scrollHeight")
+        viewport_h:int = await self.web_execute("window.innerHeight") or 800
 
-        if scroll_back_top:  # scroll back to top in same style
+        if humanization.enabled:
+            while current_y_pos < bottom_y_pos:
+                chunk = _rng.randint(int(viewport_h * 0.4), int(viewport_h * 0.85))
+                current_y_pos = min(current_y_pos + chunk, bottom_y_pos)
+                await self.web_execute(f"window.scrollTo({{top: {current_y_pos}, behavior: 'smooth'}})")
+                await asyncio.sleep(_rng.uniform(0.6, 2.0))  # reading pause
+        else:
+            while current_y_pos < bottom_y_pos:
+                current_y_pos += scroll_length
+                await self.web_execute(f"window.scrollTo(0, {current_y_pos})")
+                await asyncio.sleep(scroll_length / scroll_speed)
+
+        if scroll_back_top:
             while current_y_pos > 0:
                 current_y_pos -= scroll_length
                 await self.web_execute(f"window.scrollTo(0, {current_y_pos})")
-                await asyncio.sleep(scroll_length / scroll_speed / 2)  # double speed
+                await asyncio.sleep(scroll_length / scroll_speed / 2)
 
     async def web_select(self, selector_type:By, selector_value:str, selected_value:Any, timeout:int | float | None = None) -> Element:
         """
@@ -2217,7 +2235,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         element = await self.web_probe(By.ID, "gdpr-banner-accept", timeout = banner_timeout)
         if element is not None:
             LOG.debug("Consent banner detected, clicking accept-all button...")
-            await element.click()
+            await self._humanized_click(element)
             await self.web_sleep()
         else:
             LOG.debug("Consent banner not present; continuing without dismissal")

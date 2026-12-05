@@ -124,7 +124,7 @@ async def _extend_ad(
             # A success toast of the previous extension is still visible and would be taken for this one.
             LOG.error(" -> FAILED: Previous extension message did not disappear for ad ID %s", ad_cfg.id)
             return False
-        await extend_button.click()
+        await web._humanized_click(extend_button)
 
         # Since the Astro redesign, "Verlängern" opens a choice dialog ("Wie möchtest du deine
         # Anzeige verlängern?") offering the free "Nur verlängern" option and a paid bump-up option.

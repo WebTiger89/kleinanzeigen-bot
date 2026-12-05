@@ -198,7 +198,7 @@ async def _click_category_dialog_level(
     ):
         # Some sessions initially show only a generic entry point. Open it
         # once, then resolve the requested root against the newly visible list.
-        await offered[0][0].click()
+        await web._humanized_click(offered[0][0])
         await web.web_sleep()
         offered = await read_offered()
 
@@ -213,7 +213,7 @@ async def _click_category_dialog_level(
         )
 
     target, label = matches[0]
-    await target.click()
+    await web._humanized_click(target)
     await web.web_sleep()
     return label
 
@@ -279,7 +279,7 @@ async def _set_category_in_dialog(
         raise CategoryResolutionError(
             _("Category dialog does not have one unique apply button for '%s'.") % category
         )
-    await apply_buttons[0].click()
+    await web._humanized_click(apply_buttons[0])
     await web.web_sleep()
 
     if await _probe_category_dialog(web) is not None:
@@ -358,7 +358,7 @@ async def set_category(
             category_link = await web.web_probe(By.TEXT, "W\u00e4hle deine Kategorie", timeout = web.timeout("quick_dom"))
         if category_link is None:
             category_link = await web.web_find(By.TEXT, "Kategorie")
-        await category_link.click()
+        await web._humanized_click(category_link)
         await web.web_sleep()
 
         dialog_selector = await _probe_category_dialog(web)
@@ -384,7 +384,7 @@ async def set_category(
                 return
             await web.web_sleep()
         weiter_btn = await web.web_find(By.TEXT, "Weiter")
-        await weiter_btn.click()
+        await web._humanized_click(weiter_btn)
         await web.web_sleep()
 
         # When the configured path cannot be resolved (e.g. outdated or ambiguous),
@@ -452,11 +452,11 @@ async def resolve_category_suggestions(web:WebScrapingMixin, category:str) -> No
                     f"#ad-category-picker label[for='{radio_id}']",
                     timeout = picker_timeout,
                 )
-                await label_elem.click()
+                await web._humanized_click(label_elem)
             else:
-                await radio.click()
+                await web._humanized_click(radio)
         except TimeoutError:
-            await radio.click()
+            await web._humanized_click(radio)
         LOG.info("Category suggestion picker: selected value=%s (matched path segment).", segment)
         return
 
@@ -582,7 +582,7 @@ async def select_city_combobox_option(web:WebScrapingMixin, target:str) -> None:
     if selected_option is None:
         raise TimeoutError(_("No city combobox option matched location: %s") % target)
 
-    await selected_option.click()
+    await web._humanized_click(selected_option)
 
     async def _selection_converged() -> bool:
         """Check whether the city selection has converged on a stable value across polls."""
@@ -726,7 +726,7 @@ async def fill_image_section(web:WebScrapingMixin, ad_cfg:Ad) -> None:
                     _("Image cleanup failed before upload. Removed %(removed)d of %(total)d existing images.")
                     % {"removed": idx, "total": existing_image_count}
                 )
-            await remove_btn.click()
+            await web._humanized_click(remove_btn)
             removed_count += 1
             await web.web_sleep(300, 500)
 
@@ -1067,7 +1067,7 @@ async def _open_shipping_size_selection(
             # Check for "Andere Versandmethoden" button via text.
             other_methods = await web.web_probe(By.TEXT, "Andere Versandmethoden", timeout = short_timeout)
             if other_methods is not None:
-                await other_methods.click()
+                await web._humanized_click(other_methods)
                 await web.web_sleep(300, 500)
                 # Verify size radios appeared after clicking.
                 for size_value in _SHIPPING_SIZE_RADIO_VALUES:
@@ -1089,7 +1089,7 @@ async def _open_shipping_size_selection(
             back_button = await web.web_probe(By.TEXT, "Zur\u00fcck", timeout = short_timeout)
             if back_button is None:
                 break
-            await back_button.click()
+            await web._humanized_click(back_button)
             await web.web_sleep(300, 500)
     except TimeoutError as ex:
         raise TimeoutError(_("Failed to configure shipping options in dialog!")) from ex
@@ -1146,11 +1146,11 @@ async def set_shipping_options(web:WebScrapingMixin, ad_cfg:Ad, mode:AdUpdateStr
 
         if not shipping_size_radio_is_checked:
             LOG.debug("Selecting size '%s' (radio value=%s)", shipping_size, shipping_radio_value)
-            await shipping_size_radio.click()
+            await web._humanized_click(shipping_size_radio)
 
         await web.web_sleep(300, 500)
         weiter_btn = await web.web_find(By.TEXT, "Weiter", timeout = short_timeout)
-        await weiter_btn.click()
+        await web._humanized_click(weiter_btn)
         await web.web_sleep(500, 800)
 
         # Toggle package checkboxes by carrier code value attribute.
@@ -1176,7 +1176,7 @@ async def set_shipping_options(web:WebScrapingMixin, ad_cfg:Ad, mode:AdUpdateStr
 
             if is_checked != should_be_checked:
                 LOG.debug("Toggling carrier '%s'", carrier_code)
-                await checkbox.click()
+                await web._humanized_click(checkbox)
     except TimeoutError as ex:
         LOG.debug(ex, exc_info = True)
         raise TimeoutError(_("Failed to configure shipping options in dialog!")) from ex
@@ -1184,7 +1184,7 @@ async def set_shipping_options(web:WebScrapingMixin, ad_cfg:Ad, mode:AdUpdateStr
     try:
         # Click apply button
         fertig_btn = await web.web_find(By.TEXT, "Fertig", timeout = short_timeout)
-        await fertig_btn.click()
+        await web._humanized_click(fertig_btn)
     except TimeoutError as ex:
         raise TimeoutError(_("Unable to close shipping dialog!")) from ex
 
@@ -1246,12 +1246,12 @@ async def _set_condition(web:WebScrapingMixin, condition_value:str) -> bool:
         # Use its ID when available; otherwise use the marker on the located button.
         if trigger_id:
             trigger_btn = await web.web_find(By.ID, trigger_id, timeout = short_timeout)
-            await trigger_btn.click()
+            await web._humanized_click(trigger_btn)
         else:
             hp_btn = await web.web_probe(By.CSS_SELECTOR, 'button[data-kab-condition-trigger="true"]', timeout = short_timeout)
             if hp_btn is None:
                 raise TimeoutError(_("Condition dialog trigger button not found"))
-            await hp_btn.click()
+            await web._humanized_click(hp_btn)
 
         # Wait for dialog to open (CSS selector — redesign-safe).
         # Probe both native <dialog open> and ARIA [role="dialog"] variants.
@@ -1283,11 +1283,11 @@ async def _set_condition(web:WebScrapingMixin, condition_value:str) -> bool:
                     timeout = short_timeout,
                     error_message = _("Condition dialog label not found"),
                 )
-                await label_elem.click()
+                await web._humanized_click(label_elem)
             except TimeoutError:
-                await condition_radio.click()
+                await web._humanized_click(condition_radio)
         else:
-            await condition_radio.click()
+            await web._humanized_click(condition_radio)
     except TimeoutError as ex:
         LOG.debug("Unable to select condition [%s]", condition_value, exc_info = True)
         raise TimeoutError(_("Failed to set attribute '%s'") % "condition_s") from ex
@@ -1295,7 +1295,7 @@ async def _set_condition(web:WebScrapingMixin, condition_value:str) -> bool:
     try:
         # Click accept button
         bestaetigen_btn = await web.web_find(By.TEXT, "Best\u00e4tigen", timeout = short_timeout)
-        await bestaetigen_btn.click()
+        await web._humanized_click(bestaetigen_btn)
     except TimeoutError as ex:
         raise TimeoutError(_("Unable to close condition dialog!")) from ex
 

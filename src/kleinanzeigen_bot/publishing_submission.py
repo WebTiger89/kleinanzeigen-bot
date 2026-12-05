@@ -312,7 +312,7 @@ async def _confirm_image_hint_before_package_page(web:WebScrapingMixin) -> None:
         # The draft exists already: a vanished hint must not raise a retryable TimeoutError.
         hint = await web.web_probe(By.TEXT, "Ohne Bild ver\u00f6ffentlichen", timeout = web.timeout("quick_dom"))
         if hint is not None:
-            await hint.click()
+            await web._humanized_click(hint)
 
 
 async def _click_submit_button(
@@ -374,18 +374,18 @@ async def _handle_post_submit_prompts(web:WebScrapingMixin, *, has_images:bool) 
             key = "quick_dom",
             description = "upsell_dialog(skip)",
         )
-        await dismiss_btn.click()
+        await web._humanized_click(dismiss_btn)
         await web.web_sleep(500)  # let the dialog close animation finish
 
     imprint_btn = await web.web_probe(By.ID, "imprint-guidance-submit", timeout = quick_dom)
     if imprint_btn is not None:
-        await imprint_btn.click()
+        await web._humanized_click(imprint_btn)
 
     # check for no image question
     if not has_images:
         image_hint_button = await web.web_probe(By.TEXT, "Ohne Bild ver\u00f6ffentlichen", timeout = quick_dom)
         if image_hint_button is not None:
-            await image_hint_button.click()
+            await web._humanized_click(image_hint_button)
 
     #############################
     # wait for payment form if commercial account is used

@@ -9,7 +9,7 @@ from typing import Any, Final, cast, overload
 from urllib.parse import urlparse
 
 import nodriver, psutil  # isort: skip
-from nodriver.cdp import browser as cdp_browser, dom as cdp_dom, input_ as cdp_input, page as cdp_page, runtime as cdp_runtime  # isort: skip
+from nodriver.cdp import browser as cdp_browser, dom as cdp_dom, input_ as cdp_input, page as cdp_page, runtime as cdp_runtime, target as cdp_target  # isort: skip
 from typing import TYPE_CHECKING, TypeGuard
 
 from nodriver.core.browser import Browser
@@ -600,6 +600,9 @@ class WebScrapingMixin:  # noqa: PLR0904
             self.browser = await self._connect_to_remote_browser(remote_host, remote_port)
             LOG.info("New Browser session is %s", self.browser.websocket_url)
             self._browser_session_is_remote = True
+            if self.browser_config.profile_name:
+                await self._select_remote_profile()
+            await self._ensure_responsive_main_tab()
             await self._inject_stealth_scripts()
             return
 
@@ -658,39 +661,133 @@ class WebScrapingMixin:  # noqa: PLR0904
         """Connect to an existing browser process via remote debugging."""
         LOG.info("Using existing browser process at %s:%s", host, port)
 
+        try:
+            return await self._connect_via_devtools_port_file(host)
+        except Exception as ex:
+            LOG.info("DevToolsActivePort unavailable (%s), falling back to nodriver.start()...", ex)
+
         port_available = await self._check_port_with_retry(host, port)
+        if not port_available:
+            raise ConnectionError(_("No browser found at %s:%s and DevToolsActivePort not available.") % (host, port))
+
+        cfg = NodriverConfig(
+            browser_executable_path = self.browser_config.binary_location
+        )
+        cfg.host = host
+        cfg.port = port
+        return await nodriver.start(cfg)  # type: ignore[attr-defined]
+
+    async def _connect_via_devtools_port_file(self, host:str) -> Browser:
+        """Connect to Chrome by reading its DevToolsActivePort file (no --remote-debugging-port flag required)."""
+        from nodriver.core.util import get_registered_instances
+
+        chrome_data_dir = self._find_chrome_user_data_dir()
+        active_port_file = Path(chrome_data_dir) / "DevToolsActivePort"
         ensure(
-            port_available,
-            f"Browser process not reachable at {host}:{port}. "
-            f"Start the browser with --remote-debugging-port={port} or remove this port from your config.yaml. "
-            f"Make sure the browser is running and the port is not blocked by firewall.",
+            active_port_file.exists(),
+            f"DevToolsActivePort not found at {active_port_file}. Make sure Chrome is running.",
         )
 
-        try:
-            cfg = NodriverConfig(
-                browser_executable_path = self.browser_config.binary_location  # actually not necessary but nodriver fails without
-            )
+        lines = active_port_file.read_text().strip().splitlines()
+        port = int(lines[0])
+        ws_path = lines[1] if len(lines) > 1 else ""
+        ws_url = f"ws://{host}:{port}{ws_path}"
+        LOG.info("Connecting via DevToolsActivePort: port=%d", port)
+
+        import websockets as _ws
+        _orig_connect = _ws.connect
+
+        def _patched_connect(*args: Any, **kwargs: Any) -> Any:
+            kwargs.setdefault("open_timeout", 60)
+            return _orig_connect(*args, **kwargs)
+
+        for attempt in range(3):
+            cfg = NodriverConfig(browser_executable_path=self.browser_config.binary_location)
             cfg.host = host
             cfg.port = port
-            return await nodriver.start(cfg)  # type: ignore[attr-defined]
-        except asyncio.CancelledError:
-            self._cleanup_session_resources()
-            raise
-        except Exception as e:
-            error_msg = str(e)
-            if "root" in error_msg.lower():
-                LOG.error("Failed to connect to browser. This error often occurs when:")
-                LOG.error("1. Running as root user (try running as regular user)")
-                LOG.error("2. Browser profile is locked or in use by another process")
-                LOG.error("3. Insufficient permissions to access the browser profile")
-                LOG.error("4. Browser is not properly started with remote debugging enabled")
-                LOG.error("")
-                LOG.error("Troubleshooting steps:")
-                LOG.error("1. Close all browser instances and try again")
-                LOG.error("2. Remove the user_data_dir configuration temporarily")
-                LOG.error("3. Start browser manually with: %s --remote-debugging-port=%d", self.browser_config.binary_location, port)
-                LOG.error("4. Check if any antivirus or security software is blocking the connection")
-            raise
+            browser = Browser(cfg)
+            browser.websocket_url = ws_url
+            get_registered_instances().add(browser)
+            try:
+                _ws.connect = _patched_connect  # type: ignore[assignment]
+                try:
+                    await asyncio.wait_for(browser.attach(), timeout=65)
+                finally:
+                    _ws.connect = _orig_connect  # type: ignore[assignment]
+                await browser.update_targets()
+                return browser
+            except (TimeoutError, Exception) as ex:  # noqa: BLE001
+                if attempt < 2:
+                    LOG.info("DevToolsActivePort connect attempt %d failed (%s), retrying...", attempt + 1, ex)
+                    get_registered_instances().discard(browser)
+                    await asyncio.sleep(3)
+                else:
+                    raise
+
+    @staticmethod
+    def _find_chrome_user_data_dir() -> str:
+        """Return the platform-default Chrome user-data directory."""
+        if platform.system() == "Windows":
+            local = os.environ.get("LOCALAPPDATA", "")
+            return str(Path(local) / "Google" / "Chrome" / "User Data")
+        if platform.system() == "Darwin":
+            return str(Path.home() / "Library" / "Application Support" / "Google" / "Chrome")
+        return str(Path.home() / ".config" / "google-chrome")
+
+    async def _select_remote_profile(self) -> None:
+        """Select the configured browser profile when connected to a multi-profile Chrome."""
+        targets = await self.browser.send(cdp_target.get_targets())
+
+        contexts: dict[str, list[cdp_target.TargetInfo]] = {}
+        for t in targets:
+            if t.type_ != "page":
+                continue
+            ctx_id = str(t.browser_context_id or "")
+            contexts.setdefault(ctx_id, []).append(t)
+
+        if len(contexts) <= 1:
+            LOG.debug("Single browser context found, profile selection not needed")
+            return
+
+        target_ctx: str | None = None
+        for ctx_id, ctx_targets in contexts.items():
+            for t in ctx_targets:
+                if self._is_kleinanzeigen_page(t.url):
+                    target_ctx = ctx_id
+                    LOG.info("Found profile context %s via Kleinanzeigen tab: %s", ctx_id, t.url)
+                    break
+            if target_ctx is not None:
+                break
+
+        if target_ctx is None:
+            LOG.warning(
+                "No browser context with Kleinanzeigen tabs found for profile '%s'. "
+                "Open at least one Kleinanzeigen tab in that Chrome profile before running the bot.",
+                self.browser_config.profile_name,
+            )
+            return
+
+        self.browser._targets.sort(
+            key=lambda conn: 0 if str(getattr(conn.target, "browser_context_id", "") or "") == target_ctx else 1,
+        )
+        LOG.info("Selected browser context %s for profile '%s'", target_ctx, self.browser_config.profile_name)
+
+    async def _ensure_responsive_main_tab(self) -> None:
+        """Ensure main tab is usable; open a new one when it is stuck on a stale form page."""
+        if not self.browser:
+            return
+        tab = self.browser.main_tab
+        if tab is None:
+            return
+
+        tab_url = getattr(getattr(tab, "target", None), "url", "") or ""
+        if "p-anzeige-aufgeben" in tab_url or "p-anzeige-bearbeiten" in tab_url:
+            LOG.info("Main tab is on a stale form page, opening a fresh tab via browser.get")
+            try:
+                await self.browser.get("about:blank", new_tab=True)
+                LOG.info("Fresh tab opened successfully")
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("Could not open fresh tab: %s", exc)
 
     async def _inject_stealth_scripts(self) -> None:
         """Inject stealth overrides that run before every new document."""
@@ -1391,7 +1488,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         p2x = sx + 2 * dx / 3 + perp_x * offset2
         p2y = sy + 2 * dy / 3 + perp_y * offset2
 
-        steps = _rng.randint(20, 30)
+        steps = _rng.randint(10, 15) if self._browser_session_is_remote else _rng.randint(20, 30)
         for i in range(1, steps + 1):
             t = i / steps
             inv = 1 - t
@@ -1440,6 +1537,12 @@ class WebScrapingMixin:  # noqa: PLR0904
     async def _humanized_click(self, element:Element) -> None:
         """Click *element* with a realistic mouse path, or fall back to ``element.click()``."""
         humanization = self._get_humanization_config()
+        if self._browser_session_is_remote:
+            try:
+                await self._cdp_click_remote(element)
+            except Exception:
+                await self.web_apply(element, "(elem) => { elem.click(); }")
+            return
         if not humanization.enabled:
             await element.click()
             return
@@ -1449,6 +1552,39 @@ class WebScrapingMixin:  # noqa: PLR0904
             await self._click_at(x, y)
         except Exception:
             await element.click()
+
+    async def _scroll_into_view_remote(self, element:Element) -> None:
+        """Scroll the element into view and emit a CDP wheel event for Akamai telemetry."""
+        scroll_y = await self.web_apply(element, """(elem) => {
+            const rect = elem.getBoundingClientRect();
+            if (rect.top >= 0 && rect.bottom <= window.innerHeight) return 0;
+            elem.scrollIntoView({behavior: 'instant', block: 'center'});
+            return rect.top - window.innerHeight / 2;
+        }""")
+        if scroll_y and abs(scroll_y) > 10:
+            tab = element._tab
+            delta = int(min(max(scroll_y, -500), 500))
+            await tab.send(cdp_input.dispatch_mouse_event(
+                type_="mouseWheel", x=400, y=300, delta_x=0, delta_y=delta,
+            ))
+            await asyncio.sleep(_rng.uniform(200, 500) / 1_000)
+
+    async def _cdp_click_remote(self, element:Element) -> None:
+        """CDP click with minimal round-trips: mouseMoved + mousePressed + mouseReleased."""
+        await self._scroll_into_view_remote(element)
+        x, y = await self._get_element_clickpoint(element)
+        tab = element._tab
+        mouse_button = cdp_input.MouseButton("left")
+        rx, ry = round(x), round(y)
+        await tab.send(cdp_input.dispatch_mouse_event(type_="mouseMoved", x=rx, y=ry))
+        await asyncio.sleep(_rng.uniform(40, 120) / 1_000)
+        await tab.send(cdp_input.dispatch_mouse_event(
+            type_="mousePressed", x=rx, y=ry, button=mouse_button, click_count=1,
+        ))
+        await asyncio.sleep(min(max(_rng.lognormvariate(math.log(65), 0.3), 40), 150) / 1_000)
+        await tab.send(cdp_input.dispatch_mouse_event(
+            type_="mouseReleased", x=rx, y=ry, button=mouse_button, click_count=1,
+        ))
 
     async def _click_listbox_option_via_cdp(self, listbox:Element, value:str) -> bool:
         """Find a ``[role=option]`` in *listbox* by text and click it via CDP.
@@ -1481,8 +1617,21 @@ class WebScrapingMixin:  # noqa: PLR0904
 
         cx = rect["x"] + _rng.uniform(-0.2, 0.2) * rect.get("w", 0)
         cy = rect["y"] + _rng.uniform(-0.2, 0.2) * rect.get("h", 0)
-        await self._move_mouse_to(cx, cy)
-        await self._click_at(cx, cy)
+        if self._browser_session_is_remote:
+            rx, ry = round(cx), round(cy)
+            mouse_button = cdp_input.MouseButton("left")
+            await self.page.send(cdp_input.dispatch_mouse_event(type_="mouseMoved", x=rx, y=ry))
+            await asyncio.sleep(_rng.uniform(40, 120) / 1_000)
+            await self.page.send(cdp_input.dispatch_mouse_event(
+                type_="mousePressed", x=rx, y=ry, button=mouse_button, click_count=1,
+            ))
+            await asyncio.sleep(min(max(_rng.lognormvariate(math.log(65), 0.3), 40), 150) / 1_000)
+            await self.page.send(cdp_input.dispatch_mouse_event(
+                type_="mouseReleased", x=rx, y=ry, button=mouse_button, click_count=1,
+            ))
+        else:
+            await self._move_mouse_to(cx, cy)
+            await self._click_at(cx, cy)
         return True
 
     async def web_click(self, selector_type:By, selector_value:str, *, timeout:int | float | None = None) -> Element:
@@ -1820,6 +1969,36 @@ class WebScrapingMixin:  # noqa: PLR0904
         :raises TimeoutError: if element could not be found within time
         """
         input_field = await self.web_find(selector_type, selector_value, timeout = timeout)
+        if self._browser_session_is_remote:
+            humanization = self._get_humanization_config()
+            await self._scroll_into_view_remote(input_field)
+            await self.web_apply(input_field, "(elem) => elem.focus()")
+            await self._clear_input(input_field)
+            if humanization.enabled and humanization.typing_jitter:
+                await self._humanized_type_remote(input_field, str(text))
+            else:
+                await input_field.send_keys(str(text))
+            actual = await self.web_apply(input_field, "(elem) => elem.value")
+            if actual != str(text):
+                LOG.debug("Remote typing produced wrong value, correcting via JS setter")
+                escaped = json.dumps(str(text))
+                await self.web_apply(
+                    input_field,
+                    f"""(elem) => {{
+                        const val = {escaped};
+                        const nativeSetter = Object.getOwnPropertyDescriptor(
+                            elem.tagName === 'TEXTAREA'
+                                ? window.HTMLTextAreaElement.prototype
+                                : window.HTMLInputElement.prototype,
+                            'value'
+                        ).set;
+                        nativeSetter.call(elem, val);
+                        elem.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        elem.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    }}""",
+                )
+            await self.web_sleep()
+            return input_field
         humanization = self._get_humanization_config()
         if humanization.enabled:
             await self._humanized_click(input_field)
@@ -1861,6 +2040,96 @@ class WebScrapingMixin:  # noqa: PLR0904
             LOG.debug("Humanized typing failed, falling back to full send_keys(): %s", ex)
             await self._clear_input(input_field)
             await input_field.send_keys(text)
+
+    async def _humanized_type_remote(self, input_field:Element, text:str) -> None:
+        """Type text via CDP key events with humanized delays, using Enter for newlines.
+
+        Falls back to the JS value setter if CDP typing fails.
+        """
+        humanization = self._get_humanization_config()
+        min_ms = humanization.typing_delay_min_ms
+        max_ms = humanization.typing_delay_max_ms
+        tab = input_field._tab
+        try:
+            for char in text:
+                if _rng.random() < 0.02 and char.isalpha():  # noqa: PLR2004
+                    wrong = _rng.choice("abcdefghijklmnopqrstuvwxyz")
+                    wkc = ord(wrong.upper())
+                    await asyncio.gather(
+                        tab.send(cdp_input.dispatch_key_event(
+                            "rawKeyDown", key=wrong, code=f"Key{wrong.upper()}",
+                            windows_virtual_key_code=wkc, native_virtual_key_code=wkc,
+                        )),
+                        tab.send(cdp_input.dispatch_key_event("char", text=wrong)),
+                        tab.send(cdp_input.dispatch_key_event(
+                            "keyUp", key=wrong, code=f"Key{wrong.upper()}",
+                            windows_virtual_key_code=wkc, native_virtual_key_code=wkc,
+                        )),
+                    )
+                    await asyncio.sleep(_rng.uniform(100, 250) / 1_000)
+                    await asyncio.gather(
+                        tab.send(cdp_input.dispatch_key_event(
+                            "rawKeyDown", key="Backspace", code="Backspace",
+                            windows_virtual_key_code=8, native_virtual_key_code=8,
+                        )),
+                        tab.send(cdp_input.dispatch_key_event(
+                            "keyUp", key="Backspace", code="Backspace",
+                            windows_virtual_key_code=8, native_virtual_key_code=8,
+                        )),
+                    )
+                    await asyncio.sleep(_rng.uniform(80, 180) / 1_000)
+                if char == "\n":
+                    await asyncio.gather(
+                        tab.send(cdp_input.dispatch_key_event(
+                            "rawKeyDown", key="Enter", code="Enter",
+                            windows_virtual_key_code=13, native_virtual_key_code=13,
+                        )),
+                        tab.send(cdp_input.dispatch_key_event("char", text="\r")),
+                        tab.send(cdp_input.dispatch_key_event(
+                            "keyUp", key="Enter", code="Enter",
+                            windows_virtual_key_code=13, native_virtual_key_code=13,
+                        )),
+                    )
+                else:
+                    key_code = ord(char.upper()) if char.isalpha() else ord(char) if len(char) == 1 else 0
+                    await asyncio.gather(
+                        tab.send(cdp_input.dispatch_key_event(
+                            "rawKeyDown", key=char, code=f"Key{char.upper()}" if char.isalpha() else "",
+                            windows_virtual_key_code=key_code, native_virtual_key_code=key_code,
+                        )),
+                        tab.send(cdp_input.dispatch_key_event("char", text=char)),
+                        tab.send(cdp_input.dispatch_key_event(
+                            "keyUp", key=char, code=f"Key{char.upper()}" if char.isalpha() else "",
+                            windows_virtual_key_code=key_code, native_virtual_key_code=key_code,
+                        )),
+                    )
+                median_ms = (min_ms + max_ms) / 2 if max_ms > min_ms else min_ms
+                delay_ms = min(max(_rng.lognormvariate(math.log(max(median_ms, 1)), 0.35), min_ms), max_ms * 1.5)
+                if char in " \n\t":
+                    delay_ms *= _rng.uniform(1.3, 1.8)
+                elif char.lower() in "yqxjz":
+                    delay_ms *= _rng.uniform(1.2, 1.5)
+                elif char.lower() in "ensirat":
+                    delay_ms *= _rng.uniform(0.7, 0.9)
+                await asyncio.sleep(delay_ms / 1_000)
+        except Exception as ex:
+            LOG.debug("Remote humanized typing failed, falling back to JS input: %s", ex)
+            escaped = json.dumps(text)
+            await self.web_apply(
+                input_field,
+                f"""(elem) => {{
+                    const val = {escaped};
+                    const nativeSetter = Object.getOwnPropertyDescriptor(
+                        elem.tagName === 'TEXTAREA'
+                            ? window.HTMLTextAreaElement.prototype
+                            : window.HTMLInputElement.prototype,
+                        'value'
+                    ).set;
+                    nativeSetter.call(elem, val);
+                    elem.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    elem.dispatchEvent(new Event('change', {{bubbles: true}}));
+                }}""",
+            )
 
     async def web_open(self, url:str, *, timeout:int | float | None = None, reload_if_already_open:bool = False) -> None:
         """

@@ -49,6 +49,24 @@ _BACKUP_SELECTOR_BUDGET_FLOOR_SECONDS:Final[float] = 0.25
 _BROWSER_PROCESS_EXIT_TIMEOUT_SECONDS:Final[float] = 5.0
 _BROWSER_PROCESS_KILL_TIMEOUT_SECONDS:Final[float] = 2.0
 
+_CHAR_TO_KEY_INFO:Final[dict[str, tuple[str, int]]] = {
+    " ": ("Space", 0x20),
+    "0": ("Digit0", 0x30), "1": ("Digit1", 0x31), "2": ("Digit2", 0x32),
+    "3": ("Digit3", 0x33), "4": ("Digit4", 0x34), "5": ("Digit5", 0x35),
+    "6": ("Digit6", 0x36), "7": ("Digit7", 0x37), "8": ("Digit8", 0x38),
+    "9": ("Digit9", 0x39),
+    ".": ("Period", 0xBE), ",": ("Comma", 0xBC), "-": ("Minus", 0xBD),
+    "/": ("Slash", 0xBF), ";": ("Semicolon", 0xBA), "'": ("Quote", 0xDE),
+    "=": ("Equal", 0xBB), "[": ("BracketLeft", 0xDB), "]": ("BracketRight", 0xDD),
+    "`": ("Backquote", 0xC0),
+    "!": ("Digit1", 0x31), "@": ("Digit2", 0x32), "#": ("Digit3", 0x33),
+    "$": ("Digit4", 0x34), "%": ("Digit5", 0x35), "^": ("Digit6", 0x36),
+    "&": ("Digit7", 0x37), "*": ("Digit8", 0x38), "(": ("Digit9", 0x39),
+    ")": ("Digit0", 0x30), "_": ("Minus", 0xBD), "+": ("Equal", 0xBB),
+    "?": ("Slash", 0xBF), ":": ("Semicolon", 0xBA), '"': ("Quote", 0xDE),
+}
+_SHIFTED_CHARS:Final[frozenset[str]] = frozenset('~!@#$%^&*()_+{}|:"<>?')
+
 # Viewport jitter bounds applied when the real screen is probed successfully.
 # The base size is jittered uniformly within these ranges, capped by the
 # available screen area so the window never exceeds what the display can show.
@@ -1564,20 +1582,64 @@ class WebScrapingMixin:  # noqa: PLR0904
         if scroll_y and abs(scroll_y) > 10:
             tab = element._tab
             delta = int(min(max(scroll_y, -500), 500))
+            mx = round(self._last_mouse_x) if self._last_mouse_x >= 0 else 400
+            my = round(self._last_mouse_y) if self._last_mouse_y >= 0 else 300
             await tab.send(cdp_input.dispatch_mouse_event(
-                type_="mouseWheel", x=400, y=300, delta_x=0, delta_y=delta,
+                type_="mouseWheel", x=mx, y=my, delta_x=0, delta_y=delta,
             ))
             await asyncio.sleep(_rng.uniform(200, 500) / 1_000)
 
-    async def _cdp_click_remote(self, element:Element) -> None:
-        """CDP click with minimal round-trips: mouseMoved + mousePressed + mouseReleased."""
-        await self._scroll_into_view_remote(element)
-        x, y = await self._get_element_clickpoint(element)
-        tab = element._tab
+    async def _move_mouse_remote(self, tab:Any, target_x:float, target_y:float) -> None:
+        """Move the mouse along a quadratic Bezier curve to (*target_x*, *target_y*) via CDP.
+
+        Uses 4-6 intermediate points — enough for a human-looking trail without
+        excessive round-trips over the remote WebSocket connection.
+        """
+        sx, sy = self._last_mouse_x, self._last_mouse_y
+        if sx == -1:
+            sx, sy = 640.0, 400.0
+
+        dx = target_x - sx
+        dy = target_y - sy
+        dist = math.hypot(dx, dy)
+        if dist < 5:
+            self._last_mouse_x = target_x
+            self._last_mouse_y = target_y
+            return
+
+        perp_x = -dy / dist
+        perp_y = dx / dist
+        offset = _rng.uniform(0.1, 0.35) * dist * _rng.choice((-1, 1))
+        cpx = sx + dx / 2 + perp_x * offset
+        cpy = sy + dy / 2 + perp_y * offset
+
+        steps = _rng.randint(4, 6)
+        for i in range(1, steps + 1):
+            t = i / steps
+            inv = 1 - t
+            px = inv ** 2 * sx + 2 * inv * t * cpx + t ** 2 * target_x
+            py = inv ** 2 * sy + 2 * inv * t * cpy + t ** 2 * target_y
+
+            await tab.send(cdp_input.dispatch_mouse_event(
+                type_="mouseMoved",
+                x=round(px + _rng.gauss(0, 1.5)),
+                y=round(py + _rng.gauss(0, 1.5)),
+            ))
+
+            if t < 0.25 or t > 0.85:  # noqa: PLR2004
+                delay_ms = _rng.uniform(15, 30)
+            else:
+                delay_ms = _rng.uniform(5, 12)
+            await asyncio.sleep(delay_ms / 1_000)
+
+        self._last_mouse_x = target_x
+        self._last_mouse_y = target_y
+
+    async def _cdp_press_release(self, tab:Any, x:float, y:float) -> None:
+        """Send a mousePressed + mouseReleased pair at (*x*, *y*) via CDP."""
         mouse_button = cdp_input.MouseButton("left")
         rx, ry = round(x), round(y)
-        await tab.send(cdp_input.dispatch_mouse_event(type_="mouseMoved", x=rx, y=ry))
-        await asyncio.sleep(_rng.uniform(40, 120) / 1_000)
+        await asyncio.sleep(_rng.uniform(40, 90) / 1_000)
         await tab.send(cdp_input.dispatch_mouse_event(
             type_="mousePressed", x=rx, y=ry, button=mouse_button, click_count=1,
         ))
@@ -1585,6 +1647,14 @@ class WebScrapingMixin:  # noqa: PLR0904
         await tab.send(cdp_input.dispatch_mouse_event(
             type_="mouseReleased", x=rx, y=ry, button=mouse_button, click_count=1,
         ))
+
+    async def _cdp_click_remote(self, element:Element) -> None:
+        """CDP click with Bezier mouse trail + mousePressed + mouseReleased."""
+        await self._scroll_into_view_remote(element)
+        x, y = await self._get_element_clickpoint(element)
+        tab = element._tab
+        await self._move_mouse_remote(tab, x, y)
+        await self._cdp_press_release(tab, x, y)
 
     async def _click_listbox_option_via_cdp(self, listbox:Element, value:str) -> bool:
         """Find a ``[role=option]`` in *listbox* by text and click it via CDP.
@@ -1618,17 +1688,9 @@ class WebScrapingMixin:  # noqa: PLR0904
         cx = rect["x"] + _rng.uniform(-0.2, 0.2) * rect.get("w", 0)
         cy = rect["y"] + _rng.uniform(-0.2, 0.2) * rect.get("h", 0)
         if self._browser_session_is_remote:
-            rx, ry = round(cx), round(cy)
-            mouse_button = cdp_input.MouseButton("left")
-            await self.page.send(cdp_input.dispatch_mouse_event(type_="mouseMoved", x=rx, y=ry))
-            await asyncio.sleep(_rng.uniform(40, 120) / 1_000)
-            await self.page.send(cdp_input.dispatch_mouse_event(
-                type_="mousePressed", x=rx, y=ry, button=mouse_button, click_count=1,
-            ))
-            await asyncio.sleep(min(max(_rng.lognormvariate(math.log(65), 0.3), 40), 150) / 1_000)
-            await self.page.send(cdp_input.dispatch_mouse_event(
-                type_="mouseReleased", x=rx, y=ry, button=mouse_button, click_count=1,
-            ))
+            tab = self.page
+            await self._move_mouse_remote(tab, cx, cy)
+            await self._cdp_press_release(tab, cx, cy)
         else:
             await self._move_mouse_to(cx, cy)
             await self._click_at(cx, cy)
@@ -1971,8 +2033,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         input_field = await self.web_find(selector_type, selector_value, timeout = timeout)
         if self._browser_session_is_remote:
             humanization = self._get_humanization_config()
-            await self._scroll_into_view_remote(input_field)
-            await self.web_apply(input_field, "(elem) => elem.focus()")
+            await self._cdp_click_remote(input_field)
             await self._clear_input(input_field)
             if humanization.enabled and humanization.typing_jitter:
                 await self._humanized_type_remote(input_field, str(text))
@@ -2021,7 +2082,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         try:
             for char in text:
                 if _rng.random() < 0.02 and char.isalpha():
-                    wrong = _rng.choice("abcdefghijklmnopqrstuvwxyz")
+                    wrong = _rng.choice("abcdefghijklmnopqrstuvwxyz".replace(char.lower(), ""))
                     await input_field.send_keys(wrong)
                     await asyncio.sleep(_rng.uniform(80, 200) / 1_000)
                     await input_field.send_keys("\b")
@@ -2053,7 +2114,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         try:
             for char in text:
                 if _rng.random() < 0.02 and char.isalpha():  # noqa: PLR2004
-                    wrong = _rng.choice("abcdefghijklmnopqrstuvwxyz")
+                    wrong = _rng.choice("abcdefghijklmnopqrstuvwxyz".replace(char.lower(), ""))
                     wkc = ord(wrong.upper())
                     await asyncio.gather(
                         tab.send(cdp_input.dispatch_key_event(
@@ -2091,16 +2152,25 @@ class WebScrapingMixin:  # noqa: PLR0904
                         )),
                     )
                 else:
-                    key_code = ord(char.upper()) if char.isalpha() else ord(char) if len(char) == 1 else 0
+                    if char.isalpha():
+                        code = f"Key{char.upper()}"
+                        key_code = ord(char.upper())
+                    else:
+                        info = _CHAR_TO_KEY_INFO.get(char)
+                        code = info[0] if info else ""
+                        key_code = info[1] if info else (ord(char) if len(char) == 1 else 0)
+                    modifiers = 8 if (char.isupper() or char in _SHIFTED_CHARS) else 0
                     await asyncio.gather(
                         tab.send(cdp_input.dispatch_key_event(
-                            "rawKeyDown", key=char, code=f"Key{char.upper()}" if char.isalpha() else "",
+                            "rawKeyDown", key=char, code=code,
                             windows_virtual_key_code=key_code, native_virtual_key_code=key_code,
+                            modifiers=modifiers,
                         )),
-                        tab.send(cdp_input.dispatch_key_event("char", text=char)),
+                        tab.send(cdp_input.dispatch_key_event("char", text=char, modifiers=modifiers)),
                         tab.send(cdp_input.dispatch_key_event(
-                            "keyUp", key=char, code=f"Key{char.upper()}" if char.isalpha() else "",
+                            "keyUp", key=char, code=code,
                             windows_virtual_key_code=key_code, native_virtual_key_code=key_code,
+                            modifiers=modifiers,
                         )),
                     )
                 median_ms = (min_ms + max_ms) / 2 if max_ms > min_ms else min_ms
@@ -2363,6 +2433,24 @@ class WebScrapingMixin:  # noqa: PLR0904
 
     # pylint: enable=dangerous-default-value
 
+    async def _scroll_by(self, delta:int, viewport_h:int) -> None:
+        """Scroll by *delta* pixels using CDP wheel events (remote) or JS scrollTo (local)."""
+        if self._browser_session_is_remote:
+            mx = round(self._last_mouse_x) if self._last_mouse_x >= 0 else round(viewport_h * 0.5)
+            my = round(self._last_mouse_y) if self._last_mouse_y >= 0 else round(viewport_h * 0.4)
+            remaining = delta
+            while abs(remaining) > 0:
+                step = max(-500, min(500, remaining))
+                await self.page.send(cdp_input.dispatch_mouse_event(
+                    type_="mouseWheel", x=mx, y=my, delta_x=0, delta_y=step,
+                ))
+                remaining -= step
+                if abs(remaining) > 0:
+                    await asyncio.sleep(_rng.uniform(30, 80) / 1_000)
+        else:
+            target = await self.web_execute("window.scrollY") + delta
+            await self.web_execute(f"window.scrollTo({{top: {target}, behavior: 'smooth'}})")
+
     async def web_scroll_page_down(self, scroll_length:int = 10, scroll_speed:int = 10_000, *, scroll_back_top:bool = False) -> None:
         """
         Smoothly scrolls the current web page down.
@@ -2378,14 +2466,16 @@ class WebScrapingMixin:  # noqa: PLR0904
 
         if humanization.enabled:
             while current_y_pos < bottom_y_pos:
-                if _rng.random() < 0.15 and current_y_pos > viewport_h:
+                if _rng.random() < 0.15 and current_y_pos > viewport_h:  # noqa: PLR2004
                     back = _rng.randint(int(viewport_h * 0.2), int(viewport_h * 0.5))
-                    current_y_pos = max(0, current_y_pos - back)
-                    await self.web_execute(f"window.scrollTo({{top: {current_y_pos}, behavior: 'smooth'}})")
+                    delta = -back
+                    current_y_pos = max(0, current_y_pos + delta)
+                    await self._scroll_by(delta, viewport_h)
                     await asyncio.sleep(_rng.uniform(0.4, 1.2))
                 chunk = _rng.randint(int(viewport_h * 0.4), int(viewport_h * 0.85))
-                current_y_pos = min(current_y_pos + chunk, bottom_y_pos)
-                await self.web_execute(f"window.scrollTo({{top: {current_y_pos}, behavior: 'smooth'}})")
+                delta = min(chunk, bottom_y_pos - current_y_pos)
+                current_y_pos += delta
+                await self._scroll_by(delta, viewport_h)
                 await asyncio.sleep(_rng.uniform(0.6, 2.0))
         else:
             while current_y_pos < bottom_y_pos:
@@ -2446,7 +2536,14 @@ class WebScrapingMixin:  # noqa: PLR0904
         # ``input``/``change`` events) can be intercepted and reverted by the framework,
         # causing stale values to be concatenated on retries (e.g. "Sonstigesrene_lezard").
         await self._clear_input(input_field)
-        await input_field.send_keys(search_value)
+        if self._browser_session_is_remote:
+            humanization = self._get_humanization_config()
+            if humanization.enabled and humanization.typing_jitter:
+                await self._humanized_type_remote(input_field, search_value)
+            else:
+                await input_field.send_keys(search_value)
+        else:
+            await input_field.send_keys(search_value)
         await self.web_sleep()
 
         # From the input field, get the attribute "aria-controls" which points to the dropdown <ul> #id.
@@ -2474,11 +2571,14 @@ class WebScrapingMixin:  # noqa: PLR0904
                     ) from None
                 return input_field
 
-        # This selects the correct <li> by visible text inside the dropdown. It includes normalization, i.e. trimming
-        # leading/trailing spaces, collapsing multiple spaces, and converting underscores to spaces for matching.
-        # Hyphens are preserved since they can be legitimate characters in brand names.
-        # Matching is done case-insensitive.
-        ok = await self.web_apply(dropdown_elem, page_scripts.function("select_combobox_item", search_value))
+        try:
+            ok = await self._click_listbox_option_via_cdp(dropdown_elem, search_value)
+        except Exception:
+            LOG.debug("CDP click on combobox option failed, falling back to JS click")
+            ok = False
+
+        if not ok:
+            ok = await self.web_apply(dropdown_elem, page_scripts.function("select_combobox_item", search_value))
 
         if not ok:
             LOG.warning("No matching option found in listbox for combobox '%s'. Falling back to ArrowDown + Enter.", selected_value)
@@ -2622,8 +2722,13 @@ class WebScrapingMixin:  # noqa: PLR0904
         await self.web_apply(input_field, "(elem) => { elem.focus(); elem.select(); }")
         await self.web_sleep(min_ms = 50, max_ms = 100)
         tab = input_field._tab  # noqa: SLF001 – nodriver Element exposes its CDP tab via _tab
-        await tab.send(cdp_input.dispatch_key_event("keyDown", key = "Backspace", code = "Backspace"))
-        await tab.send(cdp_input.dispatch_key_event("keyUp", key = "Backspace", code = "Backspace"))
+        await tab.send(cdp_input.dispatch_key_event(
+            "rawKeyDown", key = "Backspace", code = "Backspace",
+            windows_virtual_key_code = 8, native_virtual_key_code = 8,
+        ))
+        await tab.send(cdp_input.dispatch_key_event("keyUp", key = "Backspace", code = "Backspace",
+            windows_virtual_key_code = 8, native_virtual_key_code = 8,
+        ))
 
     async def _dispatch_arrow_down_and_enter(self, input_field:Element) -> None:
         """Dispatch ArrowDown + Enter key events via CDP to confirm an autocomplete suggestion.
@@ -2637,12 +2742,22 @@ class WebScrapingMixin:  # noqa: PLR0904
         await self.web_apply(input_field, "(elem) => elem.focus()")
         await self.web_sleep(min_ms = 300, max_ms = 600)
         # ArrowDown to highlight the first autocomplete suggestion
-        await tab.send(cdp_input.dispatch_key_event("keyDown", key = "ArrowDown", code = "ArrowDown"))
-        await tab.send(cdp_input.dispatch_key_event("keyUp", key = "ArrowDown", code = "ArrowDown"))
+        await tab.send(cdp_input.dispatch_key_event(
+            "rawKeyDown", key = "ArrowDown", code = "ArrowDown",
+            windows_virtual_key_code = 0x28, native_virtual_key_code = 0x28,
+        ))
+        await tab.send(cdp_input.dispatch_key_event("keyUp", key = "ArrowDown", code = "ArrowDown",
+            windows_virtual_key_code = 0x28, native_virtual_key_code = 0x28,
+        ))
         await self.web_sleep(min_ms = 200, max_ms = 400)
         # Enter to confirm the selection
-        await tab.send(cdp_input.dispatch_key_event("keyDown", key = "Enter", code = "Enter", text = "\r"))
-        await tab.send(cdp_input.dispatch_key_event("keyUp", key = "Enter", code = "Enter"))
+        await tab.send(cdp_input.dispatch_key_event(
+            "rawKeyDown", key = "Enter", code = "Enter", text = "\r",
+            windows_virtual_key_code = 0x0D, native_virtual_key_code = 0x0D,
+        ))
+        await tab.send(cdp_input.dispatch_key_event("keyUp", key = "Enter", code = "Enter",
+            windows_virtual_key_code = 0x0D, native_virtual_key_code = 0x0D,
+        ))
 
     async def _validate_chrome_version_configuration(self) -> None:
         """

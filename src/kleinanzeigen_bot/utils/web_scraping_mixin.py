@@ -1474,102 +1474,12 @@ class WebScrapingMixin:  # noqa: PLR0904
         y = cy + _rng.uniform(-0.25, 0.25) * h
         return (x, y)
 
-    async def _move_mouse_to(self, x:float, y:float) -> None:
-        """Move the virtual mouse along a Bezier curve to (*x*, *y*)."""
-        if self._last_mouse_x == -1:
-            try:
-                vp = await self.web_execute("({x: window.innerWidth / 2, y: window.innerHeight / 2})")
-                self._last_mouse_x = float(vp["x"])
-                self._last_mouse_y = float(vp["y"])
-            except Exception:
-                self._last_mouse_x = 640.0
-                self._last_mouse_y = 400.0
-
-        sx, sy = self._last_mouse_x, self._last_mouse_y
-        dx = x - sx
-        dy = y - sy
-        dist = math.hypot(dx, dy)
-        if dist < 1:
-            self._last_mouse_x = x
-            self._last_mouse_y = y
-            return
-
-        # Perpendicular unit vector
-        perp_x = -dy / dist
-        perp_y = dx / dist
-
-        # Two control points at 1/3 and 2/3, offset perpendicular proportional to distance
-        offset1 = _rng.uniform(0.15, 0.45) * dist * _rng.choice((-1, 1))
-        offset2 = _rng.uniform(0.15, 0.45) * dist * _rng.choice((-1, 1))
-        p1x = sx + dx / 3 + perp_x * offset1
-        p1y = sy + dy / 3 + perp_y * offset1
-        p2x = sx + 2 * dx / 3 + perp_x * offset2
-        p2y = sy + 2 * dy / 3 + perp_y * offset2
-
-        steps = _rng.randint(10, 15) if self._browser_session_is_remote else _rng.randint(20, 30)
-        for i in range(1, steps + 1):
-            t = i / steps
-            inv = 1 - t
-            # Cubic Bezier: B(t) = (1-t)^3*P0 + 3*(1-t)^2*t*P1 + 3*(1-t)*t^2*P2 + t^3*P3
-            px = inv ** 3 * sx + 3 * inv ** 2 * t * p1x + 3 * inv * t ** 2 * p2x + t ** 3 * x
-            py = inv ** 3 * sy + 3 * inv ** 2 * t * p1y + 3 * inv * t ** 2 * p2y + t ** 3 * y
-
-            await self.page.send(cdp_input.dispatch_mouse_event(
-                type_ = "mouseMoved",
-                x = round(px + _rng.gauss(0, 1.5)),
-                y = round(py + _rng.gauss(0, 1.5)),
-            ))
-
-            # Ease-in-out timing: slow at start, fast in middle, slow at end
-            if t < 0.2:  # noqa: PLR2004  # start phase
-                delay_ms = _rng.uniform(8, 15)
-            elif t > 0.8:  # noqa: PLR2004  # end phase
-                delay_ms = _rng.uniform(8, 15)
-            else:  # middle phase
-                delay_ms = _rng.uniform(2, 5)
-            await asyncio.sleep(delay_ms / 1_000)
-
-        self._last_mouse_x = x
-        self._last_mouse_y = y
-
-    async def _click_at(self, x:float, y:float, button:str = "left") -> None:
-        """Press and release a mouse button at (*x*, *y*) via CDP."""
-        await asyncio.sleep(_rng.uniform(50, 200) / 1_000)  # hover dwell
-        mouse_button = cdp_input.MouseButton(button)
-        await self.page.send(cdp_input.dispatch_mouse_event(
-            type_ = "mousePressed",
-            x = round(x),
-            y = round(y),
-            button = mouse_button,
-            click_count = 1,
-        ))
-        await asyncio.sleep(min(max(_rng.lognormvariate(math.log(65), 0.3), 40), 150) / 1_000)
-        await self.page.send(cdp_input.dispatch_mouse_event(
-            type_ = "mouseReleased",
-            x = round(x),
-            y = round(y),
-            button = mouse_button,
-            click_count = 1,
-        ))
-
     async def _humanized_click(self, element:Element) -> None:
         """Click *element* with a realistic mouse path, or fall back to ``element.click()``."""
-        humanization = self._get_humanization_config()
-        if self._browser_session_is_remote:
-            try:
-                await self._cdp_click_remote(element)
-            except Exception:
-                await self.web_apply(element, "(elem) => { elem.click(); }")
-            return
-        if not humanization.enabled:
-            await element.click()
-            return
         try:
-            x, y = await self._get_element_clickpoint(element)
-            await self._move_mouse_to(x, y)
-            await self._click_at(x, y)
+            await self._cdp_click_remote(element)
         except Exception:
-            await element.click()
+            await self.web_apply(element, "(elem) => { elem.click(); }")
 
     async def _scroll_into_view_remote(self, element:Element) -> None:
         """Scroll the element into view and emit a CDP wheel event for Akamai telemetry."""
@@ -1687,13 +1597,9 @@ class WebScrapingMixin:  # noqa: PLR0904
 
         cx = rect["x"] + _rng.uniform(-0.2, 0.2) * rect.get("w", 0)
         cy = rect["y"] + _rng.uniform(-0.2, 0.2) * rect.get("h", 0)
-        if self._browser_session_is_remote:
-            tab = self.page
-            await self._move_mouse_remote(tab, cx, cy)
-            await self._cdp_press_release(tab, cx, cy)
-        else:
-            await self._move_mouse_to(cx, cy)
-            await self._click_at(cx, cy)
+        tab = self.page
+        await self._move_mouse_remote(tab, cx, cy)
+        await self._cdp_press_release(tab, cx, cy)
         return True
 
     async def web_click(self, selector_type:By, selector_value:str, *, timeout:int | float | None = None) -> Element:
@@ -2031,76 +1937,34 @@ class WebScrapingMixin:  # noqa: PLR0904
         :raises TimeoutError: if element could not be found within time
         """
         input_field = await self.web_find(selector_type, selector_value, timeout = timeout)
-        if self._browser_session_is_remote:
-            humanization = self._get_humanization_config()
-            await self._cdp_click_remote(input_field)
-            await self._clear_input(input_field)
-            if humanization.enabled and humanization.typing_jitter:
-                await self._humanized_type_remote(input_field, str(text))
-            else:
-                await input_field.send_keys(str(text))
-            actual = await self.web_apply(input_field, "(elem) => elem.value")
-            if actual != str(text):
-                LOG.debug("Remote typing produced wrong value, correcting via JS setter")
-                escaped = json.dumps(str(text))
-                await self.web_apply(
-                    input_field,
-                    f"""(elem) => {{
-                        const val = {escaped};
-                        const nativeSetter = Object.getOwnPropertyDescriptor(
-                            elem.tagName === 'TEXTAREA'
-                                ? window.HTMLTextAreaElement.prototype
-                                : window.HTMLInputElement.prototype,
-                            'value'
-                        ).set;
-                        nativeSetter.call(elem, val);
-                        elem.dispatchEvent(new Event('input', {{bubbles: true}}));
-                        elem.dispatchEvent(new Event('change', {{bubbles: true}}));
-                    }}""",
-                )
-            await self.web_sleep()
-            return input_field
         humanization = self._get_humanization_config()
-        if humanization.enabled:
-            await self._humanized_click(input_field)
+        await self._cdp_click_remote(input_field)
         await self._clear_input(input_field)
         if humanization.enabled and humanization.typing_jitter:
-            await self._humanized_type(input_field, str(text))
+            await self._humanized_type_remote(input_field, str(text))
         else:
             await input_field.send_keys(str(text))
+        actual = await self.web_apply(input_field, "(elem) => elem.value")
+        if actual != str(text):
+            LOG.debug("CDP typing produced wrong value, correcting via JS setter")
+            escaped = json.dumps(str(text))
+            await self.web_apply(
+                input_field,
+                f"""(elem) => {{
+                    const val = {escaped};
+                    const nativeSetter = Object.getOwnPropertyDescriptor(
+                        elem.tagName === 'TEXTAREA'
+                            ? window.HTMLTextAreaElement.prototype
+                            : window.HTMLInputElement.prototype,
+                        'value'
+                    ).set;
+                    nativeSetter.call(elem, val);
+                    elem.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    elem.dispatchEvent(new Event('change', {{bubbles: true}}));
+                }}""",
+            )
         await self.web_sleep()
         return input_field
-
-    async def _humanized_type(self, input_field:Element, text:str) -> None:
-        """Type text one character at a time with a randomized per-keystroke delay.
-
-        Falls back to a single ``send_keys`` burst if character-wise entry fails partway through.
-        """
-        humanization = self._get_humanization_config()
-        min_ms = humanization.typing_delay_min_ms
-        max_ms = humanization.typing_delay_max_ms
-        try:
-            for char in text:
-                if _rng.random() < 0.02 and char.isalpha():
-                    wrong = _rng.choice("abcdefghijklmnopqrstuvwxyz".replace(char.lower(), ""))
-                    await input_field.send_keys(wrong)
-                    await asyncio.sleep(_rng.uniform(80, 200) / 1_000)
-                    await input_field.send_keys("\b")
-                    await asyncio.sleep(_rng.uniform(40, 100) / 1_000)
-                await input_field.send_keys(char)
-                delay_ms = min_ms if max_ms <= min_ms else _rng.randint(min_ms, max_ms)
-                if delay_ms > 0:
-                    if char in " \n\t":
-                        delay_ms = int(delay_ms * _rng.uniform(1.3, 1.8))
-                    elif char.lower() in "yqxjz":
-                        delay_ms = int(delay_ms * _rng.uniform(1.2, 1.5))
-                    elif char.lower() in "ensirat":
-                        delay_ms = int(delay_ms * _rng.uniform(0.7, 0.9))
-                    await asyncio.sleep(delay_ms / 1_000)
-        except Exception as ex:
-            LOG.debug("Humanized typing failed, falling back to full send_keys(): %s", ex)
-            await self._clear_input(input_field)
-            await input_field.send_keys(text)
 
     async def _humanized_type_remote(self, input_field:Element, text:str) -> None:
         """Type text via CDP key events with humanized delays, using Enter for newlines.
@@ -2434,22 +2298,18 @@ class WebScrapingMixin:  # noqa: PLR0904
     # pylint: enable=dangerous-default-value
 
     async def _scroll_by(self, delta:int, viewport_h:int) -> None:
-        """Scroll by *delta* pixels using CDP wheel events (remote) or JS scrollTo (local)."""
-        if self._browser_session_is_remote:
-            mx = round(self._last_mouse_x) if self._last_mouse_x >= 0 else round(viewport_h * 0.5)
-            my = round(self._last_mouse_y) if self._last_mouse_y >= 0 else round(viewport_h * 0.4)
-            remaining = delta
-            while abs(remaining) > 0:
-                step = max(-500, min(500, remaining))
-                await self.page.send(cdp_input.dispatch_mouse_event(
-                    type_="mouseWheel", x=mx, y=my, delta_x=0, delta_y=step,
-                ))
-                remaining -= step
-                if abs(remaining) > 0:
-                    await asyncio.sleep(_rng.uniform(30, 80) / 1_000)
-        else:
-            target = await self.web_execute("window.scrollY") + delta
-            await self.web_execute(f"window.scrollTo({{top: {target}, behavior: 'smooth'}})")
+        """Scroll by *delta* pixels using CDP wheel events."""
+        mx = round(self._last_mouse_x) if self._last_mouse_x >= 0 else round(viewport_h * 0.5)
+        my = round(self._last_mouse_y) if self._last_mouse_y >= 0 else round(viewport_h * 0.4)
+        remaining = delta
+        while abs(remaining) > 0:
+            step = max(-500, min(500, remaining))
+            await self.page.send(cdp_input.dispatch_mouse_event(
+                type_="mouseWheel", x=mx, y=my, delta_x=0, delta_y=step,
+            ))
+            remaining -= step
+            if abs(remaining) > 0:
+                await asyncio.sleep(_rng.uniform(30, 80) / 1_000)
 
     async def web_scroll_page_down(self, scroll_length:int = 10, scroll_speed:int = 10_000, *, scroll_back_top:bool = False) -> None:
         """
@@ -2536,12 +2396,9 @@ class WebScrapingMixin:  # noqa: PLR0904
         # ``input``/``change`` events) can be intercepted and reverted by the framework,
         # causing stale values to be concatenated on retries (e.g. "Sonstigesrene_lezard").
         await self._clear_input(input_field)
-        if self._browser_session_is_remote:
-            humanization = self._get_humanization_config()
-            if humanization.enabled and humanization.typing_jitter:
-                await self._humanized_type_remote(input_field, search_value)
-            else:
-                await input_field.send_keys(search_value)
+        humanization = self._get_humanization_config()
+        if humanization.enabled and humanization.typing_jitter:
+            await self._humanized_type_remote(input_field, search_value)
         else:
             await input_field.send_keys(search_value)
         await self.web_sleep()
